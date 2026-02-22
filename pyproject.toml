@@ -1,0 +1,18 @@
+[project]
+name = "yt-timed-lyrics"
+version = "0.1.0"
+description = "YouTube → timed lyrics pipeline powered by Modal GPU and Genius API"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "ffmpeg-python>=0.2.0",
+    "lyricsgenius>=3.0.1",
+    "modal>=1.3.3",
+    "python-dotenv>=1.1.0",
+    "thefuzz[speedup]>=0.22.1",
+    "typing_extensions>=4.0.0",
+    "yt-dlp>=2026.2.21",
+]
+
+[project.scripts]
+yt-timed-lyrics = "cli:main"
