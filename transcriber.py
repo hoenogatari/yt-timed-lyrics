@@ -110,6 +110,47 @@ def _word_level_srt(segments, logger) -> str:
     return srt
 
 
+# ── Aligned word-level (Genius words + Whisper timestamps) ───────
+def _aligned_word_level_srt(segments, official_lyrics, logger) -> str:
+    import re
+
+    clean = re.sub(r"\[.*?\]", "", official_lyrics)
+    lyric_words = []
+    for line in clean.split("\n"):
+        for w in line.split():
+            w = w.strip()
+            if w:
+                lyric_words.append(w)
+
+    # Flatten Whisper word timestamps
+    whisper_words = []
+    for seg in segments:
+        for w in seg.words:
+            if w.word.strip():
+                whisper_words.append({"start": w.start, "end": w.end})
+
+    logger.info("Aligning %d Whisper timestamps → %d lyric words",
+                len(whisper_words), len(lyric_words))
+
+    srt, idx = "", 1
+    total = len(whisper_words)
+
+    for i, word in enumerate(lyric_words):
+        if i >= total:
+            logger.warning(
+                "Whisper timestamps exhausted — %d lyric word(s) left unaligned.",
+                len(lyric_words) - i,
+            )
+            break
+        srt += f"{idx}\n"
+        srt += f"{_format_time(whisper_words[i]['start'])} --> {_format_time(whisper_words[i]['end'])}\n"
+        srt += f"{word}\n\n"
+        idx += 1
+
+    logger.info("Aligned %d / %d lyric words.", idx - 1, len(lyric_words))
+    return srt
+
+
 # ── Modal GPU Function ──────────────────────────────────────────
 @app.function(image=image, gpu=MODAL_GPU, timeout=600, volumes={MODEL_DIR: model_volume})
 def transcribe(audio_bytes: bytes, official_lyrics: str = None, language: str = "en", word_level: bool = False) -> dict:
@@ -178,7 +219,10 @@ def transcribe(audio_bytes: bytes, official_lyrics: str = None, language: str = 
     result = {"lines": srt}
 
     if word_level:
-        result["words"] = _word_level_srt(segments, logger)
+        if official_lyrics:
+            result["words"] = _aligned_word_level_srt(segments, official_lyrics, logger)
+        else:
+            result["words"] = _word_level_srt(segments, logger)
 
     os.remove(tmp_path)
     logger.info("Done — %d line-level SRT entries generated.", srt.count("\n\n"))
