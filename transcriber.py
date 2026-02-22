@@ -94,10 +94,31 @@ def _aligned_transcription(segments, official_lyrics, logger) -> str:
     return srt
 
 
+# ── Word-level transcription (one word per subtitle) ─────────────
+def _word_level_srt(segments, logger) -> str:
+    srt, idx = "", 1
+    for seg in segments:
+        for w in seg.words:
+            word = w.word.strip()
+            if not word:
+                continue
+            srt += f"{idx}\n"
+            srt += f"{_format_time(w.start)} --> {_format_time(w.end)}\n"
+            srt += f"{word}\n\n"
+            idx += 1
+    logger.info("Generated %d word-level SRT entries.", idx - 1)
+    return srt
+
+
 # ── Modal GPU Function ──────────────────────────────────────────
 @app.function(image=image, gpu=MODAL_GPU, timeout=600, volumes={MODEL_DIR: model_volume})
-def transcribe(audio_bytes: bytes, official_lyrics: str = None, language: str = "en") -> str:
-    """Transcribe audio on a cloud GPU, optionally aligning to Genius lyrics."""
+def transcribe(audio_bytes: bytes, official_lyrics: str = None, language: str = "en", word_level: bool = False) -> dict:
+    """Transcribe audio on a cloud GPU, optionally aligning to Genius lyrics.
+
+    Returns a dict with:
+      - "lines": line-level SRT (always present)
+      - "words": word-level SRT (present when word_level=True)
+    """
     from faster_whisper import WhisperModel
     import logging
     import tempfile
@@ -154,6 +175,11 @@ def transcribe(audio_bytes: bytes, official_lyrics: str = None, language: str = 
     else:
         srt = _raw_transcription(segments, logger)
 
+    result = {"lines": srt}
+
+    if word_level:
+        result["words"] = _word_level_srt(segments, logger)
+
     os.remove(tmp_path)
-    logger.info("Done — %d SRT entries generated.", srt.count("\n\n"))
-    return srt
+    logger.info("Done — %d line-level SRT entries generated.", srt.count("\n\n"))
+    return result

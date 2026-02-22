@@ -3,6 +3,7 @@
 import os
 import re
 import logging
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 import yt_dlp
 import lyricsgenius
@@ -17,25 +18,52 @@ def _sanitize(name: str) -> str:
     return re.sub(r'[\\/*?:"<>|]', "", name).strip()
 
 
+def _clean_url(url: str) -> str:
+    """Strip playlist, radio, and tracking params from a YouTube URL.
+
+    Keeps only the video ID (?v=...) so yt-dlp doesn't try to fetch
+    an entire playlist or radio mix.
+    """
+    parsed = urlparse(url)
+    if "youtube.com" not in parsed.netloc and "youtu.be" not in parsed.netloc:
+        return url  # not a YouTube URL, pass through
+
+    qs = parse_qs(parsed.query)
+    if "v" in qs:
+        clean_query = urlencode({"v": qs["v"][0]})
+        cleaned = urlunparse(parsed._replace(query=clean_query))
+        if cleaned != url:
+            log.info("Cleaned URL → %s", cleaned)
+        return cleaned
+    return url
+
+
 def _clean_title(raw_title: str) -> str:
     """Strip YouTube noise from a video title to get a clean song name.
 
     Examples:
         'The Strokes - The Adults Are Talking (Official Audio)' → 'The Adults Are Talking'
+        'The Chainsmokers - Closer (Lyric) ft. Halsey'          → 'The Chainsmokers - Closer'
         'What You Know (Official Video)'                        → 'What You Know'
         'Kilby Girl'                                            → 'Kilby Girl'
     """
-    # Remove common parenthetical/bracketed suffixes
+    # 1. Remove common parenthetical/bracketed suffixes
     noise = re.compile(
         r"\s*[\(\[]"
         r"(official\s*(audio|video|music\s*video|visualizer|lyric\s*video|hd|4k)|"
-        r"lyric\s*video|lyrics|audio|video|visualizer|hd|remaster(ed)?|"
+        r"lyric\s*video|lyrics?|audio|video|visualizer|hd|4k|"
+        r"live(\s*version)?|acoustic(\s*version)?|performance|"
+        r"explicit|clean|remaster(ed)?|"
         r"feat\.?[^)\]]*|ft\.?[^)\]]*)"
         r"[\)\]]",
         re.IGNORECASE,
     )
     cleaned = noise.sub("", raw_title).strip()
-    # Also strip trailing " - Topic" from auto-generated YouTube channels
+
+    # 2. Strip unparenthesized "ft. Artist" / "feat. Artist" at end of title
+    cleaned = re.sub(r"\s+(ft\.?|feat\.?)\s+.*$", "", cleaned, flags=re.IGNORECASE).strip()
+
+    # 3. Strip trailing " - Topic" from auto-generated YouTube channels
     cleaned = re.sub(r"\s*-\s*Topic$", "", cleaned, flags=re.IGNORECASE)
     return cleaned
 
@@ -105,6 +133,7 @@ def download(url: str, base_dir: str = "downloads") -> tuple[str, str, str | Non
     """
     load_dotenv()
     genius_key = os.getenv("GENIUS_API_KEY")
+    url = _clean_url(url)
 
     # 1. Extract metadata (no download)
     log.info("Extracting metadata from YouTube…")

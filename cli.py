@@ -4,6 +4,7 @@ Usage:
     uv run cli.py                         # interactive — prompts for URL
     uv run cli.py <URL>                   # direct — skips prompt
     uv run cli.py <URL> --lang auto       # auto-detect language
+    uv run cli.py <URL> --words           # also generate word-by-word timed lyrics
 """
 
 import os
@@ -47,7 +48,7 @@ def prompt_url() -> str:
         print("  ⚠  Please enter a valid URL.\n")
 
 
-def run_pipeline(url: str, lang: str = "en"):
+def run_pipeline(url: str, lang: str = "en", word_level: bool = False):
     """Execute the full download → transcribe → save pipeline."""
     log = logging.getLogger("yt-timed-lyrics")
 
@@ -78,20 +79,31 @@ def run_pipeline(url: str, lang: str = "en"):
     # 2. Transcribe on Modal GPU
     log.info("Sending audio to Modal for GPU transcription…")
     with transcriber.app.run():
-        srt = transcriber.transcribe.remote(audio_bytes, lyrics, lang)
+        result = transcriber.transcribe.remote(audio_bytes, lyrics, lang, word_level)
 
-    # 3. Save SRT
+    # 3. Save line-level SRT
     video_id = os.path.splitext(os.path.basename(mp3_path))[0]
-    srt_path = os.path.join(target_dir, f"{video_id}_lyrics.srt")
+    line_srt_name = f"{video_id}_line_lyrics.srt"
+    srt_path = os.path.join(target_dir, line_srt_name)
     with open(srt_path, "w", encoding="utf-8") as f:
-        f.write(srt)
+        f.write(result["lines"])
+
+    # 4. Save word-level SRT (if requested)
+    word_srt_name = None
+    if "words" in result:
+        word_srt_name = f"{video_id}_word_lyrics.srt"
+        words_srt_path = os.path.join(target_dir, word_srt_name)
+        with open(words_srt_path, "w", encoding="utf-8") as f:
+            f.write(result["words"])
 
     log.info("✅ Done! Timed lyrics saved → %s", srt_path)
     print(f"\n  ✅ Output: {target_dir}/")
     print(f"     ├── {os.path.basename(mp3_path)}")
     if lyrics:
         print(f"     ├── lyrics.txt")
-    print(f"     └── {video_id}_lyrics.srt\n")
+    if word_srt_name:
+        print(f"     ├── {word_srt_name}")
+    print(f"     └── {line_srt_name}\n")
 
 
 def main():
@@ -104,13 +116,14 @@ def main():
     )
     parser.add_argument("url", nargs="?", default=None, help="YouTube URL to process")
     parser.add_argument("--lang", default="en", help="Language code for Whisper (default: en, use 'auto' for detection)")
+    parser.add_argument("--words", action="store_true", help="Also generate word-by-word timed lyrics SRT")
     args = parser.parse_args()
 
     # If no URL arg, show TUI prompt
     url = args.url if args.url else prompt_url()
     lang = None if args.lang == "auto" else args.lang
 
-    run_pipeline(url, lang=lang)
+    run_pipeline(url, lang=lang, word_level=args.words)
 
 
 if __name__ == "__main__":
