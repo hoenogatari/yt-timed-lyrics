@@ -21,3 +21,6 @@ play.log
 cookies.txt
 token.txt
 uv.lock
+
+# Video
+video/

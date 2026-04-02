@@ -106,6 +106,103 @@ def run_pipeline(url: str, lang: str = "en", word_level: bool = False):
     print(f"     └── {line_srt_name}\n")
 
 
+def run_ugc_pipeline(video_path: str):
+    """Execute the UGC masked subtitle pipeline."""
+    log = logging.getLogger("yt-timed-lyrics")
+    
+    if not os.path.exists(video_path):
+        log.error(f"Video file not found: {video_path}")
+        return
+        
+    import transcriber
+    import masker
+    import color_extractor
+    import compositor
+    import subtitle_engine
+    from moviepy import VideoFileClip
+    
+    # Setup .cache directory
+    video_dir = os.path.dirname(os.path.abspath(video_path))
+    cache_dir = os.path.join(video_dir, ".cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    
+    basename = os.path.basename(video_path)
+    audio_path = os.path.join(cache_dir, basename + ".mp3")
+    srt_path = os.path.join(cache_dir, basename + ".srt")
+    mask_path = os.path.join(cache_dir, basename + "_mask.mp4")
+    ass_path = os.path.join(cache_dir, basename + ".ass")
+    
+    # Extract audio for whisper
+    if not os.path.exists(audio_path):
+        log.info("Extracting audio from video for transcription...")
+        clip = VideoFileClip(video_path)
+        clip.audio.write_audiofile(audio_path, logger=None)
+        clip.close()
+    
+    # Get word-level SRT from Modal Whisper
+    if not os.path.exists(srt_path):
+        log.info("Sending audio to Modal for word-level transcription...")
+        with open(audio_path, "rb") as f:
+            audio_bytes = f.read()
+        with transcriber.app.run():
+            result = transcriber.transcribe.remote(audio_bytes, None, None, True)
+        
+        with open(srt_path, "w", encoding="utf-8") as f:
+            f.write(result.get("words", result.get("lines")))
+    else:
+        log.info("Using cached transcription from .cache...")
+        
+    # Get mask from Modal SAM 2
+    if not os.path.exists(mask_path):
+        log.info("Sending video to Modal for SAM tracking...")
+        with open(video_path, "rb") as f:
+            video_bytes = f.read()
+        
+        import modal
+        modal.enable_output()
+        with masker.app.run():
+            mask_bytes = masker.generate_mask_video.remote(video_bytes)
+            
+        with open(mask_path, "wb") as f:
+            f.write(mask_bytes)
+    else:
+        log.info("Using cached mask track from .cache...")
+        
+    # Extract dominant colors locally
+    log.info("Extracting dominant video colors...")
+    colors = color_extractor.get_subtitle_colors(video_path)
+    
+    # Get video dimensions and FPS for subtitle engine
+    probe_clip = VideoFileClip(video_path)
+    video_w, video_h = probe_clip.size
+    video_fps = probe_clip.fps or 30
+    probe_clip.close()
+    
+    # Generate styled .ass subtitles (word grouping + mask-aware positioning)
+    if not os.path.exists(ass_path):
+        log.info("Generating styled ASS subtitles (phrase grouping + mask positioning)...")
+        subtitle_engine.generate_ass_from_srt(
+            srt_path=srt_path,
+            mask_video_path=mask_path,
+            output_ass_path=ass_path,
+            video_w=video_w,
+            video_h=video_h,
+            video_fps=video_fps,
+            fill_color=colors["fill_color"],
+            stroke_color=colors["stroke_color"],
+        )
+    else:
+        log.info("Using cached ASS subtitles from .cache...")
+    
+    # Composite! (FFmpeg ASS burn-in → MoviePy mask overlay)
+    out_path = video_path + "_ugc_final.mp4"
+    log.info(f"Compositing final video with colors: Fill {colors['fill_color']}, Stroke {colors['stroke_color']}...")
+    compositor.composite_ugc_video(video_path, mask_path, ass_path, out_path, colors)
+    
+    log.info(f"✅ UGC Video ready at: {out_path}")
+
+
+
 def main():
     load_dotenv()
     setup_logging()
@@ -114,17 +211,30 @@ def main():
     parser = argparse.ArgumentParser(
         description="YouTube → timed lyrics pipeline",
     )
-    parser.add_argument("url", nargs="?", default=None, help="YouTube URL to process")
-    parser.add_argument("--lang", default="en", help="Language code for Whisper (default: en, use 'auto' for detection)")
-    parser.add_argument("--words", action="store_true", help="Also generate word-by-word timed lyrics SRT")
+    subparsers = parser.add_subparsers(dest="command")
+
+    # Command: fetch (Original functionality)
+    fetch_parser = subparsers.add_parser("fetch", help="Fetch YouTube audio and transcribe")
+    fetch_parser.add_argument("url", nargs="?", default=None, help="YouTube URL to process")
+    fetch_parser.add_argument("--lang", default="en", help="Language code for Whisper")
+    fetch_parser.add_argument("--words", action="store_true", help="Generate word-level SRT")
+    
+    # Command: ugc-mask
+    ugc_parser = subparsers.add_parser("ugc-mask", help="Generate masked UGC subtitles")
+    ugc_parser.add_argument("video", help="Local video file path")
+
     args = parser.parse_args()
 
-    # If no URL arg, show TUI prompt
-    url = args.url if args.url else prompt_url()
-    lang = None if args.lang == "auto" else args.lang
-
-    run_pipeline(url, lang=lang, word_level=args.words)
-
+    if args.command == "ugc-mask":
+        run_ugc_pipeline(args.video)
+    elif args.command == "fetch":
+        url = args.url if args.url else prompt_url()
+        lang = None if args.lang == "auto" else args.lang
+        run_pipeline(url, lang=lang, word_level=args.words)
+    else:
+        # Default interactive
+        url = prompt_url()
+        run_pipeline(url, lang="en", word_level=False)
 
 if __name__ == "__main__":
     main()
