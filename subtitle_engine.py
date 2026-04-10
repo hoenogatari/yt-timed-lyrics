@@ -212,7 +212,13 @@ def group_words_to_phrases(
 
     return phrases
 
-def apply_styling(phrases: list[Phrase], style_mode: int) -> list[Phrase]:
+def apply_styling(phrases: list[Phrase], font_pool: list[str], style_mode: int = 1) -> list[Phrase]:
+    """
+    Applies fonts, styles, and impact words routing based on the selected mode.
+    Mode 1: Karaoke Mode
+    Mode 2: Impact Words in Background
+    Mode 3: Italic Impact
+    """
     styled_phrases = []
     
     if style_mode == 1:
@@ -231,69 +237,44 @@ def apply_styling(phrases: list[Phrase], style_mode: int) -> list[Phrase]:
     elif style_mode == 2:
         # Mode 2: Impact Words in Background
         for p in phrases:
-            # Extract impact words (continuous chunks)
-            impacts = extract_impact_words(p.text, max_words=2)
+            impacts = extract_impact_words(p.words, max_words=2)
             if impacts:
-                impact_text = impacts[0]
-                impact_tokens = impact_text.lower().split()
+                # Use the first impact chunk for background
+                imp = impacts[0]
+                start_idx = imp['start_idx']
+                end_idx = imp['end_idx']
                 
-                bg_w = []
-                fg_w = []
-                found = False
+                bg_w = p.words[start_idx:end_idx+1]
+                fg_w = p.words[:start_idx] + p.words[end_idx+1:]
                 
-                # find sequence
-                for i in range(len(p.words) - len(impact_tokens) + 1):
-                    match = True
-                    for j in range(len(impact_tokens)):
-                        w_clean = p.words[i+j].text.lower().strip(".,!?\"'")
-                        if w_clean != impact_tokens[j].strip(".,!?\"'"):
-                            match = False
-                            break
-                    if match:
-                        bg_w = p.words[i:i+len(impact_tokens)]
-                        fg_w = p.words[:i] + p.words[i+len(impact_tokens):]
-                        found = True
-                        break
-                        
-                if found:
-                    bg_p = Phrase(words=bg_w)
-                    bg_p.is_background = True
-                    bg_p.start = p.start
-                    bg_p.end = p.end
-                    styled_phrases.append(bg_p)
-                    
-                    if fg_w:
-                        fg_p = Phrase(words=fg_w)
-                        fg_p.start = p.start
-                        fg_p.end = p.end
-                        styled_phrases.append(fg_p)
-                else:
-                    styled_phrases.append(p)
+                bg_p = Phrase(words=bg_w)
+                bg_p.is_background = True
+                bg_p.start = p.start
+                bg_p.end = p.end
+                styled_phrases.append(bg_p)
+                
+                if fg_w:
+                    fg_p = Phrase(words=fg_w)
+                    fg_p.start = p.start
+                    fg_p.end = p.end
+                    styled_phrases.append(fg_p)
             else:
                 styled_phrases.append(p)
                 
     elif style_mode == 3:
         # Mode 3: Italic Impact
         for p in phrases:
-            impacts = extract_impact_words(p.text, max_words=2)
+            impacts = extract_impact_words(p.words, max_words=2)
             if impacts:
-                impact_text = impacts[0]
-                impact_tokens = impact_text.lower().split()
-                
-                for i in range(len(p.words) - len(impact_tokens) + 1):
-                    match = True
-                    for j in range(len(impact_tokens)):
-                        w_clean = p.words[i+j].text.lower().strip(".,!?\"'")
-                        if w_clean != impact_tokens[j].strip(".,!?\"'"):
-                            match = False
-                            break
-                    if match:
-                        # Wrap words in ASS italic tags
-                        p.words[i].text = r"{\i1}" + p.words[i].text
-                        end_idx = i + len(impact_tokens) - 1
-                        p.words[end_idx].text = p.words[end_idx].text + r"{\i0}"
-                        p.text = " ".join(w.text for w in p.words)
-                        break
+                for imp in impacts:
+                    start_idx = imp['start_idx']
+                    end_idx = imp['end_idx']
+                    
+                    # Wrap words in macro tags, resolved in generate_ass
+                    p.words[start_idx].text = "[IMPACT_START]" + p.words[start_idx].text
+                    p.words[end_idx].text = p.words[end_idx].text + "[IMPACT_END]"
+                    
+                p.text = " ".join(w.text for w in p.words)
             styled_phrases.append(p)
     else:
         styled_phrases = phrases
@@ -460,12 +441,10 @@ def generate_ass(
     video_h: int,
     fill_color: tuple[int, int, int] = (255, 255, 255),
     stroke_color: tuple[int, int, int] = (0, 0, 0),
+    impact_color: tuple[int, int, int] | None = None,
     font_pool: list[str] | None = None,
 ) -> str:
-    """Generates an ASS subtitle file from styled phrases.
-
-    Returns the path to the generated .ass file.
-    """
+    """Generates an ASS subtitle file from styled phrases."""
     fonts = font_pool or DEFAULT_FONT_POOL.copy()
 
     # Build unique styles for each font in the pool
@@ -508,6 +487,11 @@ def generate_ass(
 
         # Escape special ASS characters in text
         text = phrase.text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+        
+        # Restore macro tags
+        c_tag = f"\\c&H{impact_color[2]:02X}{impact_color[1]:02X}{impact_color[0]:02X}&" if impact_color else ""
+        text = text.replace("[IMPACT_START]", r"{\i1" + c_tag + r"}")
+        text = text.replace("[IMPACT_END]", r"{\c}{\i0}")
 
         events_section += (
             f"Dialogue: 0,{start_ts},{end_ts},{safe_style},,0,0,0,,{override}{text}\n"
@@ -545,6 +529,7 @@ def generate_ass_from_srt(
     video_fps: float,
     fill_color: tuple[int, int, int] = (255, 255, 255),
     stroke_color: tuple[int, int, int] = (0, 0, 0),
+    impact_color: tuple[int, int, int] | None = None,
     font_pool: list[str] | None = None,
     seed: int = 42,
     style_mode: int = 1,
@@ -558,7 +543,7 @@ def generate_ass_from_srt(
 
     # 2. Group & Extract Styles
     base_phrases = group_words_to_phrases(words)
-    phrases = apply_styling(base_phrases, style_mode)
+    phrases = apply_styling(base_phrases, font_pool or DEFAULT_FONT_POOL, style_mode)
 
     # 3. Assign styles (fonts, sizes)
     phrases = assign_styles(phrases, video_w, video_h, font_pool, seed)
@@ -575,12 +560,12 @@ def generate_ass_from_srt(
     # 6. Generate .ass
     if bg_phrases:
         bg_path = output_ass_path.replace(".ass", "_bg.ass")
-        generate_ass(bg_phrases, bg_path, video_w, video_h, fill_color, stroke_color, font_pool)
+        generate_ass(bg_phrases, bg_path, video_w, video_h, fill_color, stroke_color, impact_color, font_pool)
         paths["bg_ass"] = bg_path
         
     if fg_phrases:
         fg_path = output_ass_path.replace(".ass", "_fg.ass")
-        generate_ass(fg_phrases, fg_path, video_w, video_h, fill_color, stroke_color, font_pool)
+        generate_ass(fg_phrases, fg_path, video_w, video_h, fill_color, stroke_color, impact_color, font_pool)
         paths["fg_ass"] = fg_path
         
     return paths

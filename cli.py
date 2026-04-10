@@ -106,7 +106,15 @@ def run_pipeline(url: str, lang: str = "en", word_level: bool = False):
     print(f"     └── {line_srt_name}\n")
 
 
-def run_ugc_pipeline(video_path: str, style: int = 1, font_dir: str | None = None, burn: bool = False):
+def run_ugc_pipeline(
+    video_path: str,
+    style: int = 1,
+    font_dir: str | None = None,
+    font_name: str = "Inter",
+    base_color: str | None = None,
+    impact_color: str | None = "yellow",
+    burn: bool = False
+):
     """Execute the UGC masked subtitle pipeline."""
     log = logging.getLogger("yt-timed-lyrics")
     
@@ -121,7 +129,7 @@ def run_ugc_pipeline(video_path: str, style: int = 1, font_dir: str | None = Non
     import subtitle_engine
     from moviepy import VideoFileClip
     
-    import uuid
+    import time
     import shutil
     
     # Setup directories
@@ -133,8 +141,8 @@ def run_ugc_pipeline(video_path: str, style: int = 1, font_dir: str | None = Non
     safe_basename = os.path.splitext(basename)[0]
     
     # Standard procedure for creating organized output folders
-    short_uuid = str(uuid.uuid4())[:8]
-    out_dir = os.path.join(video_dir, f"{safe_basename}_{short_uuid}")
+    timestamp = int(time.time())
+    out_dir = os.path.join(video_dir, f"{timestamp}_{safe_basename}")
     os.makedirs(out_dir, exist_ok=True)
     
     audio_path = os.path.join(cache_dir, basename + ".mp3")
@@ -178,11 +186,29 @@ def run_ugc_pipeline(video_path: str, style: int = 1, font_dir: str | None = Non
         with open(mask_path, "wb") as f:
             f.write(mask_bytes)
     else:
-        log.info("Using cached mask track from .cache...")
+        # Use cached mask track from .cache
+        pass
         
-    # Extract dominant colors locally
-    log.info("Extracting dominant video colors...")
-    colors = color_extractor.get_subtitle_colors(video_path)
+    def parse_color_str(color_name: str) -> tuple[int, int, int] | None:
+        if not color_name: return None
+        cmap = {"yellow": (255, 255, 0), "white": (255, 255, 255), "black": (0, 0, 0), "red": (255, 0, 0), "cyan": (0, 255, 255), "green": (0, 255, 0)}
+        clean = color_name.lower().strip()
+        if clean in cmap: return cmap[clean]
+        if clean.startswith("#") and len(clean) == 7:
+            return (int(clean[1:3], 16), int(clean[3:5], 16), int(clean[5:7], 16))
+        return None
+
+    # Handle Base Color (fill)
+    parsed_base = parse_color_str(base_color)
+    if parsed_base:
+        log.info(f"Using forced base color: {base_color} {parsed_base}")
+        colors = {"fill_color": parsed_base, "stroke_color": (0, 0, 0)}
+    else:
+        log.info("Extracting dominant video colors...")
+        colors = color_extractor.get_subtitle_colors(video_path)
+
+    # Handle Impact Color
+    parsed_impact = parse_color_str(impact_color)
     
     # Get video dimensions and FPS for subtitle engine
     probe_clip = VideoFileClip(video_path)
@@ -205,6 +231,8 @@ def run_ugc_pipeline(video_path: str, style: int = 1, font_dir: str | None = Non
         video_fps=video_fps,
         fill_color=colors["fill_color"],
         stroke_color=colors["stroke_color"],
+        impact_color=parsed_impact,
+        font_pool=[font_name],
         style_mode=style,
     )
     bg_ass_path = paths.get("bg_ass")
@@ -249,12 +277,23 @@ def main():
     ugc_parser.add_argument("video", help="Local video file path")
     ugc_parser.add_argument("--style", type=int, default=1, choices=[1, 2, 3], help="Style mode (1: Karaoke, 2: Impact Background, 3: Italic Impact)")
     ugc_parser.add_argument("--font-dir", type=str, default=None, help="Path to local font directory")
+    ugc_parser.add_argument("--font", type=str, default="Inter", help="Font family to use (default: Inter)")
+    ugc_parser.add_argument("--color", type=str, default=None, dest="base_color", help="Base subtitle color (e.g. 'white', 'yellow', '#FFFFFF'). Defaults to auto-extracted color.")
+    ugc_parser.add_argument("--impact-color", type=str, default="yellow", help="Color for impact words (default: yellow)")
     ugc_parser.add_argument("--burn", action="store_true", help="Burn subtitles into a final composited video (compute intensive)")
 
     args = parser.parse_args()
 
     if args.command == "ugc-mask":
-        run_ugc_pipeline(args.video, style=args.style, font_dir=args.font_dir, burn=args.burn)
+        run_ugc_pipeline(
+            args.video, 
+            style=args.style, 
+            font_dir=args.font_dir, 
+            font_name=args.font,
+            base_color=args.base_color,
+            impact_color=args.impact_color,
+            burn=args.burn
+        )
     elif args.command == "fetch":
         url = args.url if args.url else prompt_url()
         lang = None if args.lang == "auto" else args.lang

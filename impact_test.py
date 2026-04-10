@@ -18,13 +18,19 @@ setup_nltk()
 
 
 
-def extract_impact_words(text: str, max_words: int = 2) -> list[str]:
+from typing import Any, List, Dict
+
+def extract_impact_words(words: List[Any], max_words: int = 2) -> List[Dict[str, int]]:
     """
     Extracts the highest scoring continuous phrase of up to `max_words` length.
-    Uses an additive points system to heavily favor NOUN + NOUN or ADJ + NOUN chunks.
+    Expects a list of Word objects with .text, .start, .end properties.
+    Returns a list of dicts: [{"start_idx": int, "end_idx": int}]
     """
-    words = nltk.word_tokenize(text)
-    tagged = nltk.pos_tag(words)
+    if not words:
+        return []
+        
+    texts = [w.text for w in words]
+    tagged = nltk.pos_tag(texts)
     
     # HIGHER score is better
     points_map = {
@@ -48,19 +54,42 @@ def extract_impact_words(text: str, max_words: int = 2) -> list[str]:
     }
 
     word_info = []
-    for word, tag in tagged:
-        w_lower = word.lower()
-        is_stop = len(w_lower) <= 2 or w_lower in stop_words or not word.isalnum()
+    
+    for i, (word_text, tag) in enumerate(tagged):
+        w_lower = word_text.lower()
+        is_stop = len(w_lower) <= 2 or w_lower in stop_words or not word_text.isalnum()
         
         base_points = points_map.get(tag, 1) # Default 1 pt
         if is_stop:
             base_points = -10 # Massive penalty to prevent inclusion
             
+        # Calculate pause bonus
+        pause_bonus = 0.0
+        
+        # Pause before
+        if i > 0:
+            pause_before = words[i].start - words[i-1].end
+            if pause_before > 0:
+                pause_bonus += min(pause_before * 10, 5)  # up to 5 pts. Ex: 0.4s pause -> +4 pts
+        else:
+            pause_bonus += 2 # slight bonus for being first word in phrase
+            
+        # Pause after
+        if i < len(words) - 1:
+            pause_after = words[i+1].start - words[i].end
+            if pause_after > 0:
+                pause_bonus += min(pause_after * 10, 5)
+        else:
+            pause_bonus += 2 # slight bonus for being last word in phrase
+            
+        final_base = base_points + pause_bonus
+            
         word_info.append({
-            "word": word,
-            "points": base_points,
+            "word": word_text,
+            "points": final_base,
             "is_stop": is_stop,
-            "length": len(word)
+            "length": len(word_text),
+            "pause_bonus": pause_bonus
         })
 
     # Generate all valid 1-gram and 2-gram chunks
@@ -89,8 +118,8 @@ def extract_impact_words(text: str, max_words: int = 2) -> list[str]:
             final_score = total_points + structural_bonus + char_bonus
             
             # Require a minimum score to be considered 'impactful'
-            # A single strong word is ~10 points, so let's set threshold to 7.5
-            if final_score > 7.5:
+            # A single strong word is ~10 points, so let's set threshold to 8.0
+            if final_score > 8.0:
                 chunk_str = " ".join(w["word"] for w in chunk)
                 all_chunks.append({
                     "text": chunk_str,
@@ -111,13 +140,16 @@ def extract_impact_words(text: str, max_words: int = 2) -> list[str]:
         chunk_indices = set(range(chunk['start_idx'], chunk['end_idx'] + 1))
         if not chunk_indices.intersection(used_indices):
             # No overlap, add it
-            selected_chunks.append(chunk)
+            selected_chunks.append({
+                "start_idx": chunk['start_idx'],
+                "end_idx": chunk['end_idx']
+            })
             used_indices.update(chunk_indices)
             
-    # Sort selected chunks chronologically so they can be displayed sequentially
+    # Sort selected chunks chronologically
     selected_chunks.sort(key=lambda x: x['start_idx'])
     
-    return [c['text'] for c in selected_chunks]
+    return selected_chunks
 
 if __name__ == "__main__":
     from subtitle_engine import parse_word_srt, group_words_to_phrases
@@ -130,9 +162,15 @@ if __name__ == "__main__":
         print(f"Total phrases: {len(phrases)}\n")
         
         for p in phrases:
-            impacts = extract_impact_words(p.text, max_words=2)
+            impacts = extract_impact_words(p.words, max_words=2)
             print(f"Phrase: {p.text}")
-            print(f"Impact: {impacts}")
+            
+            for imp in impacts:
+                extracted_words = p.words[imp['start_idx'] : imp['end_idx']+1]
+                extracted_text = " ".join(w.text for w in extracted_words)
+                print(f"Impact: {extracted_text} (idxs: {imp['start_idx']}-{imp['end_idx']})")
+                
             print("-" * 40)
     except Exception as e:
-        print(f"Error: {e}")
+        import traceback
+        traceback.print_exc()
