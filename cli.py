@@ -106,7 +106,7 @@ def run_pipeline(url: str, lang: str = "en", word_level: bool = False):
     print(f"     └── {line_srt_name}\n")
 
 
-def run_ugc_pipeline(video_path: str):
+def run_ugc_pipeline(video_path: str, style: int = 1, font_dir: str | None = None, burn: bool = False):
     """Execute the UGC masked subtitle pipeline."""
     log = logging.getLogger("yt-timed-lyrics")
     
@@ -121,16 +121,28 @@ def run_ugc_pipeline(video_path: str):
     import subtitle_engine
     from moviepy import VideoFileClip
     
-    # Setup .cache directory
+    import uuid
+    import shutil
+    
+    # Setup directories
     video_dir = os.path.dirname(os.path.abspath(video_path))
     cache_dir = os.path.join(video_dir, ".cache")
     os.makedirs(cache_dir, exist_ok=True)
     
     basename = os.path.basename(video_path)
+    safe_basename = os.path.splitext(basename)[0]
+    
+    # Standard procedure for creating organized output folders
+    short_uuid = str(uuid.uuid4())[:8]
+    out_dir = os.path.join(video_dir, f"{safe_basename}_{short_uuid}")
+    os.makedirs(out_dir, exist_ok=True)
+    
     audio_path = os.path.join(cache_dir, basename + ".mp3")
     srt_path = os.path.join(cache_dir, basename + ".srt")
     mask_path = os.path.join(cache_dir, basename + "_mask.mp4")
-    ass_path = os.path.join(cache_dir, basename + ".ass")
+    
+    # We will output ASS files directly to the organized folder
+    ass_path = os.path.join(out_dir, f"{safe_basename}.ass")
     
     # Extract audio for whisper
     if not os.path.exists(audio_path):
@@ -179,27 +191,40 @@ def run_ugc_pipeline(video_path: str):
     probe_clip.close()
     
     # Generate styled .ass subtitles (word grouping + mask-aware positioning)
-    if not os.path.exists(ass_path):
-        log.info("Generating styled ASS subtitles (phrase grouping + mask positioning)...")
-        subtitle_engine.generate_ass_from_srt(
-            srt_path=srt_path,
-            mask_video_path=mask_path,
-            output_ass_path=ass_path,
-            video_w=video_w,
-            video_h=video_h,
-            video_fps=video_fps,
-            fill_color=colors["fill_color"],
-            stroke_color=colors["stroke_color"],
-        )
+    bg_ass_path = ass_path.replace(".ass", "_bg.ass")
+    fg_ass_path = ass_path.replace(".ass", "_fg.ass")
+    
+    # Force regenerate ASS to respect style changes
+    log.info(f"Generating styled ASS subtitles (Mode {style})...")
+    paths = subtitle_engine.generate_ass_from_srt(
+        srt_path=srt_path,
+        mask_video_path=mask_path,
+        output_ass_path=ass_path,
+        video_w=video_w,
+        video_h=video_h,
+        video_fps=video_fps,
+        fill_color=colors["fill_color"],
+        stroke_color=colors["stroke_color"],
+        style_mode=style,
+    )
+    bg_ass_path = paths.get("bg_ass")
+    fg_ass_path = paths.get("fg_ass")
+    
+    # Copy original video into output folder for completeness
+    out_video_path = os.path.join(out_dir, basename)
+    if not os.path.exists(out_video_path):
+        shutil.copy2(video_path, out_video_path)
+    
+    if burn:
+        # Composite! (FFmpeg ASS burn-in → MoviePy mask overlay)
+        burned_path = os.path.join(out_dir, f"{safe_basename}_ugc_style{style}_burned.mp4")
+        log.info(f"Burning subtitles to final video with colors: Fill {colors['fill_color']}, Stroke {colors['stroke_color']}...")
+        compositor.composite_ugc_video(video_path, mask_path, bg_ass_path, fg_ass_path, burned_path, colors, font_dir)
+        log.info(f"✅ Burned UGC Video ready at: {burned_path}")
     else:
-        log.info("Using cached ASS subtitles from .cache...")
-    
-    # Composite! (FFmpeg ASS burn-in → MoviePy mask overlay)
-    out_path = video_path + "_ugc_final.mp4"
-    log.info(f"Compositing final video with colors: Fill {colors['fill_color']}, Stroke {colors['stroke_color']}...")
-    compositor.composite_ugc_video(video_path, mask_path, ass_path, out_path, colors)
-    
-    log.info(f"✅ UGC Video ready at: {out_path}")
+        log.info("Skipping intensive burn-in process (--burn not provided).")
+        
+    log.info(f"📂 Output files organized in: {out_dir}")
 
 
 
@@ -222,11 +247,14 @@ def main():
     # Command: ugc-mask
     ugc_parser = subparsers.add_parser("ugc-mask", help="Generate masked UGC subtitles")
     ugc_parser.add_argument("video", help="Local video file path")
+    ugc_parser.add_argument("--style", type=int, default=1, choices=[1, 2, 3], help="Style mode (1: Karaoke, 2: Impact Background, 3: Italic Impact)")
+    ugc_parser.add_argument("--font-dir", type=str, default=None, help="Path to local font directory")
+    ugc_parser.add_argument("--burn", action="store_true", help="Burn subtitles into a final composited video (compute intensive)")
 
     args = parser.parse_args()
 
     if args.command == "ugc-mask":
-        run_ugc_pipeline(args.video)
+        run_ugc_pipeline(args.video, style=args.style, font_dir=args.font_dir, burn=args.burn)
     elif args.command == "fetch":
         url = args.url if args.url else prompt_url()
         lang = None if args.lang == "auto" else args.lang

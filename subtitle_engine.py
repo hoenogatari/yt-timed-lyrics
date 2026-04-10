@@ -13,6 +13,8 @@ import re
 import random
 import logging
 from dataclasses import dataclass, field
+from impact_test import extract_impact_words
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
@@ -71,12 +73,15 @@ class Phrase:
     pos_x: int = 0
     pos_y: int = 0
     alignment: int = 5  # ASS numpad center
+    is_background: bool = False
 
     def __post_init__(self):
         if self.words:
             self.text = " ".join(w.text for w in self.words)
-            self.start = self.words[0].start
-            self.end = self.words[-1].end
+            if not self.start:
+                self.start = self.words[0].start
+            if not self.end:
+                self.end = self.words[-1].end
 
 
 # ── Step 1: Parse SRT ────────────────────────────────────────────
@@ -203,17 +208,103 @@ def group_words_to_phrases(
             merged.pop()
 
     phrases = [Phrase(words=w) for w in merged]
-    logger.info("Grouped %d words into %d phrases", len(words), len(phrases))
+    logger.info("Grouped %d words into %d base phrases", len(words), len(phrases))
 
     return phrases
+
+def apply_styling(phrases: list[Phrase], style_mode: int) -> list[Phrase]:
+    styled_phrases = []
+    
+    if style_mode == 1:
+        # Mode 1: Cumulative Karaoke
+        for p in phrases:
+            cumulative_words = []
+            for i, w in enumerate(p.words):
+                cumulative_words.append(w)
+                end_time = p.words[i+1].start if i + 1 < len(p.words) else p.end
+                
+                new_p = Phrase(words=list(cumulative_words))
+                new_p.start = w.start # Pop in at this word's start time
+                new_p.end = end_time
+                styled_phrases.append(new_p)
+                
+    elif style_mode == 2:
+        # Mode 2: Impact Words in Background
+        for p in phrases:
+            # Extract impact words (continuous chunks)
+            impacts = extract_impact_words(p.text, max_words=2)
+            if impacts:
+                impact_text = impacts[0]
+                impact_tokens = impact_text.lower().split()
+                
+                bg_w = []
+                fg_w = []
+                found = False
+                
+                # find sequence
+                for i in range(len(p.words) - len(impact_tokens) + 1):
+                    match = True
+                    for j in range(len(impact_tokens)):
+                        w_clean = p.words[i+j].text.lower().strip(".,!?\"'")
+                        if w_clean != impact_tokens[j].strip(".,!?\"'"):
+                            match = False
+                            break
+                    if match:
+                        bg_w = p.words[i:i+len(impact_tokens)]
+                        fg_w = p.words[:i] + p.words[i+len(impact_tokens):]
+                        found = True
+                        break
+                        
+                if found:
+                    bg_p = Phrase(words=bg_w)
+                    bg_p.is_background = True
+                    bg_p.start = p.start
+                    bg_p.end = p.end
+                    styled_phrases.append(bg_p)
+                    
+                    if fg_w:
+                        fg_p = Phrase(words=fg_w)
+                        fg_p.start = p.start
+                        fg_p.end = p.end
+                        styled_phrases.append(fg_p)
+                else:
+                    styled_phrases.append(p)
+            else:
+                styled_phrases.append(p)
+                
+    elif style_mode == 3:
+        # Mode 3: Italic Impact
+        for p in phrases:
+            impacts = extract_impact_words(p.text, max_words=2)
+            if impacts:
+                impact_text = impacts[0]
+                impact_tokens = impact_text.lower().split()
+                
+                for i in range(len(p.words) - len(impact_tokens) + 1):
+                    match = True
+                    for j in range(len(impact_tokens)):
+                        w_clean = p.words[i+j].text.lower().strip(".,!?\"'")
+                        if w_clean != impact_tokens[j].strip(".,!?\"'"):
+                            match = False
+                            break
+                    if match:
+                        # Wrap words in ASS italic tags
+                        p.words[i].text = r"{\i1}" + p.words[i].text
+                        end_idx = i + len(impact_tokens) - 1
+                        p.words[end_idx].text = p.words[end_idx].text + r"{\i0}"
+                        p.text = " ".join(w.text for w in p.words)
+                        break
+            styled_phrases.append(p)
+    else:
+        styled_phrases = phrases
+        
+    return styled_phrases
 
 
 # ── Step 3: Mask-Aware Positioning ──────────────────────────────
 
-def _get_mask_bbox_at_time(mask_video_path: str, timestamp: float, video_fps: float) -> tuple[int, int, int, int] | None:
-    """Reads the mask video at a given timestamp and returns (top, bottom, left, right) of the white region.
-    Returns None if no mask content is found.
-    """
+def _get_mask_frame(mask_video_path: str, timestamp: float, video_fps: float) -> np.ndarray | None:
+    """Reads the mask video at a given timestamp and returns a binary numpy array."""
     cap = cv2.VideoCapture(mask_video_path)
     if not cap.isOpened():
         return None
@@ -229,18 +320,9 @@ def _get_mask_bbox_at_time(mask_video_path: str, timestamp: float, video_fps: fl
     if not ret:
         return None
 
-    # Convert to grayscale and threshold
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     _, binary = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY)
-
-    # Find bounding box of white pixels
-    coords = cv2.findNonZero(binary)
-    if coords is None:
-        return None
-
-    x, y, w, h = cv2.boundingRect(coords)
-    return (y, y + h, x, x + w)  # top, bottom, left, right
-
+    return binary
 
 def compute_text_positions(
     phrases: list[Phrase],
@@ -249,54 +331,65 @@ def compute_text_positions(
     video_h: int,
     video_fps: float,
 ) -> list[Phrase]:
-    """Computes safe text positions for each phrase based on the mask bounding box.
-
-    Places text in the largest vertical free zone (above or below the mask subject).
-    """
+    """Computes safe text positions using quadrant-based free space analysis."""
     margin_x = int(video_w * MARGIN_X_FRAC)
     margin_y = int(video_h * MARGIN_Y_FRAC)
 
     for phrase in phrases:
-        # Sample mask at the midpoint of the phrase
         mid_time = (phrase.start + phrase.end) / 2.0
-        bbox = _get_mask_bbox_at_time(mask_video_path, mid_time, video_fps)
+        binary = _get_mask_frame(mask_video_path, mid_time, video_fps)
 
-        if bbox is None:
-            # No mask content — place at bottom-center
+        if binary is None:
+            # Default placement
             phrase.pos_x = video_w // 2
             phrase.pos_y = video_h - margin_y - phrase.font_size
-            phrase.alignment = 2  # bottom-center
+            phrase.alignment = 2
             continue
 
-        mask_top, mask_bottom, mask_left, mask_right = bbox
+        # Quadrant analysis (Top vs Bottom free space)
+        # We consider "white" (255) as blocked, "black" (0) as free space.
+        top_half = binary[0:video_h//2, :]
+        bottom_half = binary[video_h//2:video_h, :]
 
-        # Space above mask vs below mask
-        space_above = mask_top - margin_y
-        space_below = video_h - mask_bottom - margin_y
+        black_top = np.sum(top_half == 0)
+        black_bottom = np.sum(bottom_half == 0)
 
-        if space_below >= space_above and space_below > phrase.font_size * 1.5:
-            # Place below the mask
-            phrase.pos_x = video_w // 2
-            phrase.pos_y = mask_bottom + margin_y + phrase.font_size // 2
-            phrase.alignment = 8  # top-center (anchor at top of text, below mask)
-        elif space_above > phrase.font_size * 1.5:
-            # Place above the mask
-            phrase.pos_x = video_w // 2
-            phrase.pos_y = max(margin_y + phrase.font_size, mask_top - margin_y)
-            phrase.alignment = 2  # bottom-center (anchor at bottom of text, above mask)
+        # Bounding box of the subject to avoid overlapping completely
+        coords = cv2.findNonZero(binary)
+        if coords is not None:
+            x, y, w, h = cv2.boundingRect(coords)
+            mask_top, mask_bottom, mask_left, mask_right = y, y+h, x, x+w
         else:
-            # Very little space — try to the side of the mask
-            mask_center_x = (mask_left + mask_right) // 2
-            if mask_center_x > video_w // 2:
-                # Mask is right-of-center, place text left
-                phrase.pos_x = max(margin_x + phrase.font_size, mask_left // 2)
-                phrase.pos_y = video_h // 2
-                phrase.alignment = 4  # middle-left
+            mask_top, mask_bottom, mask_left, mask_right = 0, 0, 0, 0
+
+        if phrase.is_background:
+            # Background Impact Word: center behind the top of the subject's head
+            head_y = mask_top
+            if head_y < video_h * 0.1: 
+                head_y = video_h // 3 # Fallback if head is out of frame
+            
+            phrase.pos_x = video_w // 2
+            phrase.pos_y = head_y + (phrase.font_size // 2)
+            phrase.alignment = 5 # middle-center
+        else:
+            # Foreground text: place in freest vertical half
+            space_above = mask_top - margin_y
+            space_below = video_h - mask_bottom - margin_y
+
+            # Prefer the half with more black pixels, or fallback to bounding box space
+            if black_bottom > black_top and space_below > phrase.font_size:
+                phrase.pos_x = video_w // 2
+                phrase.pos_y = mask_bottom + margin_y + phrase.font_size // 2
+                phrase.alignment = 8
+            elif space_above > phrase.font_size:
+                phrase.pos_x = video_w // 2
+                phrase.pos_y = max(margin_y + phrase.font_size, mask_top - margin_y)
+                phrase.alignment = 2
             else:
-                # Mask is left-of-center, place text right
-                phrase.pos_x = min(video_w - margin_x, mask_right + (video_w - mask_right) // 2)
-                phrase.pos_y = video_h // 2
-                phrase.alignment = 6  # middle-right
+                # Fallback to absolute bottom
+                phrase.pos_x = video_w // 2
+                phrase.pos_y = video_h - margin_y - phrase.font_size
+                phrase.alignment = 2
 
     return phrases
 
@@ -320,7 +413,9 @@ def assign_styles(
 
         # Size: based on word count
         wc = len(phrase.words)
-        if wc <= 2:
+        if phrase.is_background:
+            ratio = 0.20 # Huge font for background impact words
+        elif wc <= 2:
             ratio = FONT_SIZE_RATIO_LARGE
         elif wc <= 4:
             ratio = FONT_SIZE_RATIO_MEDIUM
@@ -332,7 +427,6 @@ def assign_styles(
         phrase.font_size = int(video_h * ratio * jitter)
 
         # Clamp: ensure text doesn't exceed available width
-        # Rough estimate: each char ~0.6 * font_size wide
         estimated_text_width = len(phrase.text) * phrase.font_size * 0.55
         max_text_width = video_w * (1 - 2 * MARGIN_X_FRAC)
         if estimated_text_width > max_text_width and len(phrase.text) > 0:
@@ -453,16 +547,18 @@ def generate_ass_from_srt(
     stroke_color: tuple[int, int, int] = (0, 0, 0),
     font_pool: list[str] | None = None,
     seed: int = 42,
-) -> str:
+    style_mode: int = 1,
+) -> dict[str, str | None]:
     """Full pipeline: SRT → Phrases → Styled → Positioned → .ass file.
 
-    Returns the path to the generated .ass file.
+    Returns a dict with 'bg_ass' and 'fg_ass' paths.
     """
     # 1. Parse
     words = parse_word_srt(srt_path)
 
-    # 2. Group
-    phrases = group_words_to_phrases(words)
+    # 2. Group & Extract Styles
+    base_phrases = group_words_to_phrases(words)
+    phrases = apply_styling(base_phrases, style_mode)
 
     # 3. Assign styles (fonts, sizes)
     phrases = assign_styles(phrases, video_w, video_h, font_pool, seed)
@@ -470,10 +566,21 @@ def generate_ass_from_srt(
     # 4. Compute mask-aware positions
     phrases = compute_text_positions(phrases, mask_video_path, video_w, video_h, video_fps)
 
-    # 5. Generate .ass
-    return generate_ass(
-        phrases, output_ass_path,
-        video_w, video_h,
-        fill_color, stroke_color,
-        font_pool,
-    )
+    # 5. Split foreground and background phrases
+    bg_phrases = [p for p in phrases if p.is_background]
+    fg_phrases = [p for p in phrases if not p.is_background]
+
+    paths = {"bg_ass": None, "fg_ass": None}
+    
+    # 6. Generate .ass
+    if bg_phrases:
+        bg_path = output_ass_path.replace(".ass", "_bg.ass")
+        generate_ass(bg_phrases, bg_path, video_w, video_h, fill_color, stroke_color, font_pool)
+        paths["bg_ass"] = bg_path
+        
+    if fg_phrases:
+        fg_path = output_ass_path.replace(".ass", "_fg.ass")
+        generate_ass(fg_phrases, fg_path, video_w, video_h, fill_color, stroke_color, font_pool)
+        paths["fg_ass"] = fg_path
+        
+    return paths
