@@ -32,6 +32,11 @@ MAX_WORDS_PER_PHRASE = 7
 # Min words per phrase — avoid single-word phrases when possible
 MIN_WORDS_PER_PHRASE = 2
 
+# How long to keep the last word visible after it's spoken when a silence follows
+# (Mode 1 karaoke only — prevents an abrupt cut but avoids lingering during pauses)
+WORD_LINGER_SECS = 0.15
+
+
 # Font pool — bold display fonts suitable for UGC captions
 # Order matters: first is the default/fallback
 DEFAULT_FONT_POOL = [
@@ -147,6 +152,13 @@ def group_words_to_phrases(
     if not words:
         return []
 
+    # Calculate dynamic stretch threshold
+    durs = [w.end - w.start for w in words]
+    mean_dur = sum(durs) / len(durs) if durs else 0
+    variance = sum((x - mean_dur)**2 for x in durs) / len(durs) if durs else 0
+    std_dur = variance ** 0.5
+    stretch_threshold = mean_dur + (1.2 * std_dur)
+
     # Common function words that shouldn't end a phrase alone
     _FUNCTION_WORDS = {
         "i", "a", "an", "the", "my", "me", "we", "he", "she", "it",
@@ -161,7 +173,12 @@ def group_words_to_phrases(
         gap = words[i].start - words[i - 1].end
         at_max = len(current) >= max_words
 
-        if gap > pause_threshold or at_max:
+        curr_dur = words[i].end - words[i].start
+        prev_dur = words[i-1].end - words[i-1].start
+        is_curr_stretched = curr_dur >= stretch_threshold
+        is_prev_stretched = prev_dur >= stretch_threshold
+
+        if gap > pause_threshold or at_max or is_curr_stretched or is_prev_stretched:
             # Look-back: if we're splitting due to max_words and the last
             # 1-2 words are function words, split before them instead
             if at_max and len(current) >= 3:
@@ -183,27 +200,36 @@ def group_words_to_phrases(
     if current:
         raw_phrases.append(current)
 
-    # Merge very short phrases with neighbors
+    # Merge very short phrases with neighbors, but ONLY when the gap between them
+    # is small enough to be acceptable visually. A big pause must stay as a phrase
+    # boundary even if that means an orphan single-word event.
     merged: list[list[Word]] = []
     i = 0
     while i < len(raw_phrases):
         chunk = list(raw_phrases[i])
-        # Forward-merge: absorb next phrases if this one is too short
+        # Forward-merge: absorb next phrase only if:
+        #   (a) this chunk is still under min_words,
+        #   (b) the combined length fits in max_words, AND
+        #   (c) the gap between them is not a meaningful pause
         while (
             len(chunk) < min_words
             and i + 1 < len(raw_phrases)
             and len(chunk) + len(raw_phrases[i + 1]) <= max_words
         ):
+            gap_between = raw_phrases[i + 1][0].start - chunk[-1].end
+            if gap_between > pause_threshold:
+                break  # respect the silence — don't merge across a real pause
             i += 1
             chunk.extend(raw_phrases[i])
         merged.append(chunk)
         i += 1
 
-    # Handle trailing single-word phrases: merge into previous if possible
+    # Handle trailing single-word phrases: merge into previous if gap is small
     if len(merged) > 1 and len(merged[-1]) == 1:
         last = merged[-1]
         prev = merged[-2]
-        if len(prev) + len(last) <= max_words + 1:  # allow slight overflow for final phrase
+        gap_between = last[0].start - prev[-1].end
+        if len(prev) + len(last) <= max_words + 1 and gap_between <= pause_threshold:
             merged[-2] = prev + last
             merged.pop()
 
@@ -212,47 +238,74 @@ def group_words_to_phrases(
 
     return phrases
 
-def apply_styling(phrases: list[Phrase], font_pool: list[str], style_mode: int = 1) -> list[Phrase]:
+def apply_styling(
+    phrases: list[Phrase],
+    font_pool: list[str],
+    style_mode: int = 1,
+    global_mean_dur: float | None = None,
+) -> list[Phrase]:
     """
     Applies fonts, styles, and impact words routing based on the selected mode.
-    Mode 1: Karaoke Mode
-    Mode 2: Impact Words in Background
-    Mode 3: Italic Impact
+
+    Args:
+        phrases:         Grouped phrases to style.
+        font_pool:       List of font names.
+        style_mode:      1 = Karaoke, 2 = Impact background, 3 = Italic/bold impact.
+        global_mean_dur: Mean word duration across the full clip for accurate stretch
+                         scoring. When provided, impact detection is calibrated globally
+                         instead of phrase-locally.
     """
     styled_phrases = []
-    
+
     if style_mode == 1:
-        # Mode 1: Cumulative Karaoke
+        # Mode 1: Cumulative Karaoke — reveal words one at a time.
+        # Each sub-event starts when word[i] begins and ends when word[i+1] starts,
+        # UNLESS the gap to the next word is a real pause — in that case we cut the
+        # event at word[i].end + WORD_LINGER_SECS so the screen goes blank.
         for p in phrases:
             cumulative_words = []
             for i, w in enumerate(p.words):
                 cumulative_words.append(w)
-                end_time = p.words[i+1].start if i + 1 < len(p.words) else p.end
-                
+                if i + 1 < len(p.words):
+                    gap = p.words[i + 1].start - w.end
+                    if gap > PAUSE_THRESHOLD:
+                        # Blank the screen during silence; next word restarts accumulation.
+                        end_time = w.end + WORD_LINGER_SECS
+                        new_p = Phrase(words=list(cumulative_words))
+                        new_p.start = w.start
+                        new_p.end = end_time
+                        styled_phrases.append(new_p)
+                        cumulative_words = []  # fresh start after the pause
+                        continue
+                    else:
+                        end_time = p.words[i + 1].start
+                else:
+                    end_time = p.end
+
                 new_p = Phrase(words=list(cumulative_words))
-                new_p.start = w.start # Pop in at this word's start time
+                new_p.start = w.start
                 new_p.end = end_time
                 styled_phrases.append(new_p)
-                
+
     elif style_mode == 2:
         # Mode 2: Impact Words in Background
         for p in phrases:
-            impacts = extract_impact_words(p.words, max_words=2)
+            impacts = extract_impact_words(p.words, max_words=2, global_mean_dur=global_mean_dur)
             if impacts:
                 # Use the first impact chunk for background
                 imp = impacts[0]
                 start_idx = imp['start_idx']
                 end_idx = imp['end_idx']
-                
-                bg_w = p.words[start_idx:end_idx+1]
-                fg_w = p.words[:start_idx] + p.words[end_idx+1:]
-                
+
+                bg_w = p.words[start_idx:end_idx + 1]
+                fg_w = p.words[:start_idx] + p.words[end_idx + 1:]
+
                 bg_p = Phrase(words=bg_w)
                 bg_p.is_background = True
                 bg_p.start = p.start
                 bg_p.end = p.end
                 styled_phrases.append(bg_p)
-                
+
                 if fg_w:
                     fg_p = Phrase(words=fg_w)
                     fg_p.start = p.start
@@ -260,25 +313,35 @@ def apply_styling(phrases: list[Phrase], font_pool: list[str], style_mode: int =
                     styled_phrases.append(fg_p)
             else:
                 styled_phrases.append(p)
-                
+
     elif style_mode == 3:
-        # Mode 3: Italic Impact
+        # Mode 3: Italic Impact & Dynamic Bold
+        # A word is BOLD if it's phrase-final or follows a notable pause AND is a
+        # content POS. A word is ITALIC if its total impact score is high (driven by
+        # uncapped pause_score + stretch_score) and it's not a stop word.
+        from impact_test import get_word_scores
         for p in phrases:
-            impacts = extract_impact_words(p.words, max_words=2)
-            if impacts:
-                for imp in impacts:
-                    start_idx = imp['start_idx']
-                    end_idx = imp['end_idx']
-                    
-                    # Wrap words in macro tags, resolved in generate_ass
-                    p.words[start_idx].text = "[IMPACT_START]" + p.words[start_idx].text
-                    p.words[end_idx].text = p.words[end_idx].text + "[IMPACT_END]"
-                    
-                p.text = " ".join(w.text for w in p.words)
+            scores = get_word_scores(p.words, global_mean_dur=global_mean_dur)
+            for i, w_score in enumerate(scores):
+                is_phrase_final = i == len(p.words) - 1
+                notable_pause = w_score['pause_after_raw'] > 0.2
+                content_pos = w_score['pos_tag'].startswith(('NN', 'VB', 'JJ'))
+
+                is_bold = (is_phrase_final or notable_pause) and content_pos
+                is_italic = w_score['points'] >= 8.0 and not w_score['is_stop']
+
+                # Wrap words in macro tags, resolved in generate_ass
+                if is_bold:
+                    p.words[i].text = "[BOLD_START]" + p.words[i].text + "[BOLD_END]"
+                if is_italic:
+                    p.words[i].text = "[ITALIC_START]" + p.words[i].text + "[ITALIC_END]"
+
+            p.text = " ".join(w.text for w in p.words)
             styled_phrases.append(p)
+
     else:
         styled_phrases = phrases
-        
+
     return styled_phrases
 
 
@@ -443,6 +506,7 @@ def generate_ass(
     stroke_color: tuple[int, int, int] = (0, 0, 0),
     impact_color: tuple[int, int, int] | None = None,
     font_pool: list[str] | None = None,
+    style_mode: int = 1,
 ) -> str:
     """Generates an ASS subtitle file from styled phrases."""
     fonts = font_pool or DEFAULT_FONT_POOL.copy()
@@ -485,13 +549,25 @@ def generate_ass(
             f"}}"
         )
 
-        # Escape special ASS characters in text
-        text = phrase.text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+        # Reconstruct text with styles
+        if style_mode == 3:
+            # Word-by-word fade-in
+            word_texts = []
+            for w in phrase.words:
+                rel_start = int(max(0, w.start - phrase.start) * 1000)
+                rel_end = rel_start + 100  # 100ms fade-in
+                w_escaped = w.text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+                word_texts.append(f"{{\\alpha&HFF&\\t({rel_start},{rel_end},\\alpha&H00&)}}{w_escaped}")
+            text = " ".join(word_texts)
+        else:
+            text = phrase.text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
         
         # Restore macro tags
         c_tag = f"\\c&H{impact_color[2]:02X}{impact_color[1]:02X}{impact_color[0]:02X}&" if impact_color else ""
-        text = text.replace("[IMPACT_START]", r"{\i1" + c_tag + r"}")
-        text = text.replace("[IMPACT_END]", r"{\c}{\i0}")
+        text = text.replace("[ITALIC_START]", r"{\i1" + c_tag + r"}").replace("[ITALIC_END]", r"{\c}{\i0}")
+        text = text.replace("[BOLD_START]", r"{\b1}").replace("[BOLD_END]", r"{\b0}")
+        # Legacy compatibility
+        text = text.replace("[IMPACT_START]", r"{\i1" + c_tag + r"}").replace("[IMPACT_END]", r"{\c}{\i0}")
 
         events_section += (
             f"Dialogue: 0,{start_ts},{end_ts},{safe_style},,0,0,0,,{override}{text}\n"
@@ -541,9 +617,15 @@ def generate_ass_from_srt(
     # 1. Parse
     words = parse_word_srt(srt_path)
 
-    # 2. Group & Extract Styles
+    # Compute global mean word duration — used by impact scoring for stretch calibration.
+    # Doing this BEFORE grouping ensures we capture the full timing distribution of the clip.
+    all_durs = [w.end - w.start for w in words]
+    global_mean_dur = sum(all_durs) / len(all_durs) if all_durs else None
+    logger.info("Global mean word duration: %.3fs", global_mean_dur or 0)
+
+    # 2. Group & apply styles (global_mean_dur threaded into impact detection)
     base_phrases = group_words_to_phrases(words)
-    phrases = apply_styling(base_phrases, font_pool or DEFAULT_FONT_POOL, style_mode)
+    phrases = apply_styling(base_phrases, font_pool or DEFAULT_FONT_POOL, style_mode, global_mean_dur=global_mean_dur)
 
     # 3. Assign styles (fonts, sizes)
     phrases = assign_styles(phrases, video_w, video_h, font_pool, seed)
@@ -560,12 +642,12 @@ def generate_ass_from_srt(
     # 6. Generate .ass
     if bg_phrases:
         bg_path = output_ass_path.replace(".ass", "_bg.ass")
-        generate_ass(bg_phrases, bg_path, video_w, video_h, fill_color, stroke_color, impact_color, font_pool)
+        generate_ass(bg_phrases, bg_path, video_w, video_h, fill_color, stroke_color, impact_color, font_pool, style_mode)
         paths["bg_ass"] = bg_path
         
     if fg_phrases:
         fg_path = output_ass_path.replace(".ass", "_fg.ass")
-        generate_ass(fg_phrases, fg_path, video_w, video_h, fill_color, stroke_color, impact_color, font_pool)
+        generate_ass(fg_phrases, fg_path, video_w, video_h, fill_color, stroke_color, impact_color, font_pool, style_mode)
         paths["fg_ass"] = fg_path
         
     return paths
