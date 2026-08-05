@@ -62,8 +62,10 @@ cp .env.example .env
 | `USE_MODAL` | `false` | Set to `true` to use Modal cloud GPU; `false` for local CPU/GPU execution |
 | `WHISPER_MODEL` | `base` | Local Whisper model (`tiny`, `base`, `small`, `medium`, `large-v3`) |
 | `WHISPER_DEVICE` | `cpu` | Local execution device (`cpu`, `cuda`, `auto`) |
+| `CPU_THREADS` | auto (`os.cpu_count()`) | Multi-threading core count for CTranslate2 / Whisper on Mac |
 | `GENIUS_API_KEY` | — | [genius.com/api-clients](https://genius.com/api-clients) |
 | `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` | — | [modal.com/settings](https://modal.com/settings) (Required only if `USE_MODAL=true`) |
+
 
 
 ### 4. Run

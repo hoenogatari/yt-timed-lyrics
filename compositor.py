@@ -13,7 +13,22 @@ import tempfile
 
 from moviepy import VideoFileClip, CompositeVideoClip
 
+import sys
+
 logger = logging.getLogger("compositor")
+
+
+def _get_ffmpeg_encoder() -> tuple[str, list[str]]:
+    """Detect optimal video encoder for the current platform (macOS VideoToolbox vs libx264)."""
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(["ffmpeg", "-encoders"], capture_output=True, text=True)
+            if "h264_videotoolbox" in res.stdout:
+                logger.info("Using macOS VideoToolbox hardware video encoder (h264_videotoolbox).")
+                return "h264_videotoolbox", ["-b:v", "6M"]
+        except Exception:
+            pass
+    return "libx264", ["-preset", "fast", "-crf", "18"]
 
 
 def _burn_ass_subtitles(base_video_path: str, ass_path: str, output_path: str) -> str:
@@ -26,21 +41,21 @@ def _burn_ass_subtitles(base_video_path: str, ass_path: str, output_path: str) -
     """
     # FFmpeg needs forward slashes and escaped colons on Windows for the ass filter
     ass_filter_path = ass_path.replace("\\", "/").replace(":", "\\:")
+    encoder, enc_opts = _get_ffmpeg_encoder()
 
     cmd = [
         "ffmpeg",
         "-y",  # overwrite
         "-i", base_video_path,
         "-vf", f"ass='{ass_filter_path}'",
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "18",
+        "-c:v", encoder,
+    ] + enc_opts + [
         "-c:a", "aac",
         "-b:a", "192k",
         output_path,
     ]
 
-    logger.info("Burning ASS subtitles via FFmpeg...")
+    logger.info("Burning ASS subtitles via FFmpeg (encoder: %s)...", encoder)
     logger.debug("FFmpeg command: %s", " ".join(cmd))
 
     result = subprocess.run(
@@ -64,7 +79,9 @@ def _apply_mask_overlay(subbed_video_path: str, base_video_path: str, mask_video
     and the original base video with the SAM mask applied becomes the foreground.
     The result: subtitles appear behind the person.
     """
-    logger.info("Applying mask overlay via MoviePy...")
+    num_threads = os.cpu_count() or 4
+    encoder, _ = _get_ffmpeg_encoder()
+    logger.info("Applying mask overlay via MoviePy (threads=%d, codec=%s)...", num_threads, encoder)
 
     # Background: video with subtitles already burned in
     bg_clip = VideoFileClip(subbed_video_path)
@@ -81,9 +98,9 @@ def _apply_mask_overlay(subbed_video_path: str, base_video_path: str, mask_video
     final.write_videofile(
         output_path,
         fps=bg_clip.fps,
-        codec="libx264",
+        codec=encoder,
         audio_codec="aac",
-        threads=1,
+        threads=num_threads,
     )
 
     bg_clip.close()

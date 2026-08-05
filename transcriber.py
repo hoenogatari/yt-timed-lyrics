@@ -226,10 +226,11 @@ def transcribe_local(
 
     model_name = model_name or os.environ.get("WHISPER_MODEL", "base")
     device = device or os.environ.get("WHISPER_DEVICE", "cpu")
+    cpu_threads = int(os.environ.get("CPU_THREADS", str(os.cpu_count() or 4)))
     compute_type = "int8" if device == "cpu" else "float16"
 
-    logger.info("Loading local faster-whisper model '%s' on %s (compute_type=%s)…", model_name, device, compute_type)
-    model = WhisperModel(model_name, device=device, compute_type=compute_type)
+    logger.info("Loading local faster-whisper model '%s' on %s (threads=%d, compute_type=%s)…", model_name, device, cpu_threads, compute_type)
+    model = WhisperModel(model_name, device=device, compute_type=compute_type, cpu_threads=cpu_threads)
 
     return _run_whisper_and_align(model, audio_bytes, official_lyrics, language, word_level, logger)
 
