@@ -57,10 +57,14 @@ uv run python scripts/patch_lyricsgenius.py
 cp .env.example .env
 ```
 
-| Key | Where to get it |
-|-----|----------------|
-| `GENIUS_API_KEY` | [genius.com/api-clients](https://genius.com/api-clients) |
-| `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` | [modal.com/settings](https://modal.com/settings) |
+| Key | Default | Description / Where to get it |
+|-----|---------|-------------------------------|
+| `USE_MODAL` | `false` | Set to `true` to use Modal cloud GPU; `false` for local CPU/GPU execution |
+| `WHISPER_MODEL` | `base` | Local Whisper model (`tiny`, `base`, `small`, `medium`, `large-v3`) |
+| `WHISPER_DEVICE` | `cpu` | Local execution device (`cpu`, `cuda`, `auto`) |
+| `GENIUS_API_KEY` | — | [genius.com/api-clients](https://genius.com/api-clients) |
+| `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` | — | [modal.com/settings](https://modal.com/settings) (Required only if `USE_MODAL=true`) |
+
 
 ### 4. Run
 
@@ -88,18 +92,20 @@ uv run cli.py https://www.youtube.com/watch?v=oTwVce9eWb4
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--local` | default | Force local CPU/GPU execution using `faster-whisper` (bypasses Modal). |
+| `--modal` | off | Force cloud GPU execution via Modal serverless GPU. |
 | `--lang` | `en` | Language code for Whisper (`en`, `es`, `ja`, etc.). Use `auto` for auto-detection. |
 | `--words` | off | Also generate a word-by-word timed lyrics SRT (`*_word_lyrics.srt`). |
 
 ```bash
-# Auto-detect language
-uv run cli.py <URL> --lang auto
+# Force local execution (default if USE_MODAL=false)
+uv run cli.py fetch <URL> --local
 
-# Spanish song
-uv run cli.py <URL> --lang es
+# Force Modal cloud GPU execution
+uv run cli.py fetch <URL> --modal
 
-# Generate word-by-word timed lyrics alongside line-level
-uv run cli.py <URL> --words
+# Auto-detect language locally
+uv run cli.py fetch <URL> --lang auto
 ```
 
 > **Note:** The Whisper model (~3GB) is cached in a Modal Volume on first run. Subsequent runs load instantly from cache.

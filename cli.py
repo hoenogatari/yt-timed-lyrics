@@ -48,7 +48,7 @@ def prompt_url() -> str:
         print("  ⚠  Please enter a valid URL.\n")
 
 
-def run_pipeline(url: str, lang: str = "en", word_level: bool = False):
+def run_pipeline(url: str, lang: str = "en", word_level: bool = False, use_modal: bool | None = None):
     """Execute the full download → transcribe → save pipeline."""
     log = logging.getLogger("yt-timed-lyrics")
 
@@ -76,10 +76,8 @@ def run_pipeline(url: str, lang: str = "en", word_level: bool = False):
     else:
         log.warning("No Genius lyrics found — will use raw Whisper transcription.")
 
-    # 2. Transcribe on Modal GPU
-    log.info("Sending audio to Modal for GPU transcription…")
-    with transcriber.app.run():
-        result = transcriber.transcribe.remote(audio_bytes, lyrics, lang, word_level)
+    # 2. Transcribe (Local or Modal GPU)
+    result = transcriber.transcribe(audio_bytes, lyrics, lang, word_level, use_modal=use_modal)
 
     # 3. Save line-level SRT
     video_id = os.path.splitext(os.path.basename(mp3_path))[0]
@@ -113,7 +111,8 @@ def run_ugc_pipeline(
     font_name: str = "Inter",
     base_color: str | None = None,
     impact_color: str | None = "yellow",
-    burn: bool = False
+    burn: bool = False,
+    use_modal: bool | None = None,
 ):
     """Execute the UGC masked subtitle pipeline."""
     log = logging.getLogger("yt-timed-lyrics")
@@ -159,13 +158,12 @@ def run_ugc_pipeline(
         clip.audio.write_audiofile(audio_path, logger=None)
         clip.close()
     
-    # Get word-level SRT from Modal Whisper
+    # Get word-level SRT from Whisper
     if not os.path.exists(srt_path):
-        log.info("Sending audio to Modal for word-level transcription...")
+        log.info("Transcribing audio for word-level timestamps...")
         with open(audio_path, "rb") as f:
             audio_bytes = f.read()
-        with transcriber.app.run():
-            result = transcriber.transcribe.remote(audio_bytes, None, None, True)
+        result = transcriber.transcribe(audio_bytes, None, None, True, use_modal=use_modal)
         
         with open(srt_path, "w", encoding="utf-8") as f:
             f.write(result.get("words", result.get("lines")))
@@ -264,6 +262,10 @@ def main():
     parser = argparse.ArgumentParser(
         description="YouTube → timed lyrics pipeline",
     )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--modal", action="store_true", help="Force cloud GPU execution via Modal")
+    mode_group.add_argument("--local", action="store_true", help="Force local CPU/GPU execution (no Modal)")
+
     subparsers = parser.add_subparsers(dest="command")
 
     # Command: fetch (Original functionality)
@@ -271,6 +273,9 @@ def main():
     fetch_parser.add_argument("url", nargs="?", default=None, help="YouTube URL to process")
     fetch_parser.add_argument("--lang", default="en", help="Language code for Whisper")
     fetch_parser.add_argument("--words", action="store_true", help="Generate word-level SRT")
+    fetch_mode = fetch_parser.add_mutually_exclusive_group()
+    fetch_mode.add_argument("--modal", action="store_true", help="Force cloud GPU execution via Modal")
+    fetch_mode.add_argument("--local", action="store_true", help="Force local CPU/GPU execution (no Modal)")
     
     # Command: ugc-mask
     ugc_parser = subparsers.add_parser("ugc-mask", help="Generate masked UGC subtitles")
@@ -281,8 +286,17 @@ def main():
     ugc_parser.add_argument("--color", type=str, default=None, dest="base_color", help="Base subtitle color (e.g. 'white', 'yellow', '#FFFFFF'). Defaults to auto-extracted color.")
     ugc_parser.add_argument("--impact-color", type=str, default="yellow", help="Color for impact words (default: yellow)")
     ugc_parser.add_argument("--burn", action="store_true", help="Burn subtitles into a final composited video (compute intensive)")
+    ugc_mode = ugc_parser.add_mutually_exclusive_group()
+    ugc_mode.add_argument("--modal", action="store_true", help="Force cloud GPU execution via Modal")
+    ugc_mode.add_argument("--local", action="store_true", help="Force local CPU/GPU execution (no Modal)")
 
     args = parser.parse_args()
+
+    use_modal = None
+    if getattr(args, "modal", False):
+        use_modal = True
+    elif getattr(args, "local", False):
+        use_modal = False
 
     if args.command == "ugc-mask":
         run_ugc_pipeline(
@@ -292,16 +306,18 @@ def main():
             font_name=args.font,
             base_color=args.base_color,
             impact_color=args.impact_color,
-            burn=args.burn
+            burn=args.burn,
+            use_modal=use_modal,
         )
     elif args.command == "fetch":
         url = args.url if args.url else prompt_url()
         lang = None if args.lang == "auto" else args.lang
-        run_pipeline(url, lang=lang, word_level=args.words)
+        run_pipeline(url, lang=lang, word_level=args.words, use_modal=use_modal)
     else:
         # Default interactive
         url = prompt_url()
-        run_pipeline(url, lang="en", word_level=False)
+        run_pipeline(url, lang="en", word_level=False, use_modal=use_modal)
+
 
 if __name__ == "__main__":
     main()

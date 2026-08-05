@@ -151,30 +151,102 @@ def _aligned_word_level_srt(segments, official_lyrics, logger) -> str:
     return srt
 
 
-# ── Modal GPU Function ──────────────────────────────────────────
-@app.function(image=image, gpu=MODAL_GPU, timeout=600, volumes={MODEL_DIR: model_volume})
-def transcribe(audio_bytes: bytes, official_lyrics: str = None, language: str = "en", word_level: bool = False) -> dict:
-    """Transcribe audio on a cloud GPU, optionally aligning to Genius lyrics.
+def _run_whisper_and_align(model, audio_bytes: bytes, official_lyrics: str = None, language: str = "en", word_level: bool = False, logger=None) -> dict:
+    """Common transcription and alignment pipeline using a loaded Whisper model."""
+    import tempfile
+    import os
 
-    Returns a dict with:
-      - "lines": line-level SRT (always present)
-      - "words": word-level SRT (present when word_level=True)
-    """
+    if logger is None:
+        import logging
+        logger = logging.getLogger("transcriber")
+
+    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+        tmp.write(audio_bytes)
+        tmp_path = tmp.name
+
+    try:
+        logger.info("Transcribing audio…")
+        transcribe_opts = {"word_timestamps": True}
+        if language:
+            transcribe_opts["language"] = language
+            logger.info("Language set to '%s'.", language)
+        if official_lyrics:
+            import re
+            clean_prompt = re.sub(r"\[.*?\]", "", official_lyrics)  # strip [Chorus] etc.
+            transcribe_opts["initial_prompt"] = clean_prompt
+            logger.info("Using Genius lyrics as initial prompt for Whisper.")
+
+        segments, info = model.transcribe(tmp_path, **transcribe_opts)
+        logger.info(
+            "Detected language '%s' (confidence %.0f%%)",
+            info.language,
+            info.language_probability * 100,
+        )
+
+        segments = list(segments)
+
+        if official_lyrics:
+            srt = _aligned_transcription(segments, official_lyrics, logger)
+        else:
+            srt = _raw_transcription(segments, logger)
+
+        result = {"lines": srt}
+
+        if word_level:
+            if official_lyrics:
+                result["words"] = _aligned_word_level_srt(segments, official_lyrics, logger)
+            else:
+                result["words"] = _word_level_srt(segments, logger)
+
+        logger.info("Done — %d line-level SRT entries generated.", srt.count("\n\n"))
+        return result
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def transcribe_local(
+    audio_bytes: bytes,
+    official_lyrics: str = None,
+    language: str = "en",
+    word_level: bool = False,
+    model_name: str = None,
+    device: str = None,
+) -> dict:
+    """Transcribe audio locally using faster-whisper without Modal."""
     from faster_whisper import WhisperModel
     import logging
-    import tempfile
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s  %(levelname)-8s  %(message)s",
         datefmt="%H:%M:%S",
     )
-    logger = logging.getLogger("transcriber")
+    logger = logging.getLogger("transcriber-local")
 
-    # Write bytes to temp file
-    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-        tmp.write(audio_bytes)
-        tmp_path = tmp.name
+    model_name = model_name or os.environ.get("WHISPER_MODEL", "base")
+    device = device or os.environ.get("WHISPER_DEVICE", "cpu")
+    compute_type = "int8" if device == "cpu" else "float16"
+
+    logger.info("Loading local faster-whisper model '%s' on %s (compute_type=%s)…", model_name, device, compute_type)
+    model = WhisperModel(model_name, device=device, compute_type=compute_type)
+
+    return _run_whisper_and_align(model, audio_bytes, official_lyrics, language, word_level, logger)
+
+
+# ── Modal GPU Function ──────────────────────────────────────────
+@app.function(image=image, gpu=MODAL_GPU, timeout=600, volumes={MODEL_DIR: model_volume})
+def transcribe_remote(audio_bytes: bytes, official_lyrics: str = None, language: str = "en", word_level: bool = False) -> dict:
+    """Transcribe audio on Modal cloud GPU."""
+    from faster_whisper import WhisperModel
+    import logging
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s  %(levelname)-8s  %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logger = logging.getLogger("transcriber-remote")
 
     # Load model from volume cache, or download and cache it
     model_path = os.path.join(MODEL_DIR, "large-v3")
@@ -188,42 +260,37 @@ def transcribe(audio_bytes: bytes, official_lyrics: str = None, language: str = 
         model_volume.commit()
         logger.info("Model cached to volume for future runs.")
 
-    logger.info("Transcribing…")
-    
-    # Prime Whisper with the official lyrics so it knows what words to expect.
-    transcribe_opts = {"word_timestamps": True}
-    if language:
-        transcribe_opts["language"] = language
-        logger.info("Language set to '%s'.", language)
-    if official_lyrics:
-        import re
-        clean_prompt = re.sub(r"\[.*?\]", "", official_lyrics)  # strip [Chorus] etc.
-        transcribe_opts["initial_prompt"] = clean_prompt
-        logger.info("Using Genius lyrics as initial prompt for Whisper.")
-    
-    segments, info = model.transcribe(tmp_path, **transcribe_opts)
-    logger.info(
-        "Detected language '%s' (confidence %.0f%%)",
-        info.language,
-        info.language_probability * 100,
-    )
+    return _run_whisper_and_align(model, audio_bytes, official_lyrics, language, word_level, logger)
 
-    # Materialise segments (generator consumed once)
-    segments = list(segments)
 
-    if official_lyrics:
-        srt = _aligned_transcription(segments, official_lyrics, logger)
+# Alias for backward compatibility
+transcribe_modal = transcribe_remote
+
+
+def transcribe(
+    audio_bytes: bytes,
+    official_lyrics: str = None,
+    language: str = "en",
+    word_level: bool = False,
+    use_modal: bool | None = None,
+) -> dict:
+    """Unified entrypoint for transcription.
+
+    Routes to Modal GPU if use_modal is True (or USE_MODAL env is "true"),
+    otherwise transcribes locally.
+    """
+    if use_modal is None:
+        use_modal_env = os.environ.get("USE_MODAL", "false").lower()
+        use_modal = use_modal_env in ("true", "1", "yes")
+
+    import logging
+    log = logging.getLogger("transcriber")
+
+    if use_modal:
+        log.info("Sending audio to Modal for GPU transcription…")
+        with app.run():
+            return transcribe_remote.remote(audio_bytes, official_lyrics, language, word_level)
     else:
-        srt = _raw_transcription(segments, logger)
+        log.info("Transcribing audio locally…")
+        return transcribe_local(audio_bytes, official_lyrics, language, word_level)
 
-    result = {"lines": srt}
-
-    if word_level:
-        if official_lyrics:
-            result["words"] = _aligned_word_level_srt(segments, official_lyrics, logger)
-        else:
-            result["words"] = _word_level_srt(segments, logger)
-
-    os.remove(tmp_path)
-    logger.info("Done — %d line-level SRT entries generated.", srt.count("\n\n"))
-    return result
