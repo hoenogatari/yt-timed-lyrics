@@ -26,19 +26,17 @@ logger = logging.getLogger("subtitle_engine")
 # Pause threshold in seconds — gap bigger than this starts a new phrase
 PAUSE_THRESHOLD = 0.4
 
-# Max words per phrase — hard cap for readability
-MAX_WORDS_PER_PHRASE = 7
+# Max words per phrase — hard cap for readability (max 4 words on canvas)
+MAX_WORDS_PER_PHRASE = 4
 
-# Min words per phrase — avoid single-word phrases when possible
-MIN_WORDS_PER_PHRASE = 2
+# Min words per phrase
+MIN_WORDS_PER_PHRASE = 1
 
 # How long to keep the last word visible after it's spoken when a silence follows
-# (Mode 1 karaoke only — prevents an abrupt cut but avoids lingering during pauses)
 WORD_LINGER_SECS = 0.15
 
 
 # Font pool — bold display fonts suitable for UGC captions
-# Order matters: first is the default/fallback
 DEFAULT_FONT_POOL = [
     "Impact",
     "Bebas Neue",
@@ -47,10 +45,10 @@ DEFAULT_FONT_POOL = [
     "Bangers",
 ]
 
-# Font size range relative to video height
-FONT_SIZE_RATIO_LARGE = 0.11   # for 1-2 word phrases
-FONT_SIZE_RATIO_MEDIUM = 0.08  # for 3-4 word phrases
-FONT_SIZE_RATIO_SMALL = 0.065  # for 5+ word phrases
+# Font size range relative to video height (punchier impact scaling)
+FONT_SIZE_RATIO_LARGE = 0.14   # for 1-2 word phrases
+FONT_SIZE_RATIO_MEDIUM = 0.10  # for 3-4 word phrases
+FONT_SIZE_RATIO_SMALL = 0.08   # fallback
 
 # Margins from edges (as fraction of video dimension)
 MARGIN_X_FRAC = 0.05
@@ -492,9 +490,9 @@ def _ass_timestamp(seconds: float) -> str:
 
 
 def _ass_color(rgb: tuple[int, int, int], alpha: int = 0) -> str:
-    """Converts (R, G, B) to ASS color format &HAABBGGRR&."""
+    """Converts (R, G, B) to ASS color format &HAABBGGRR."""
     r, g, b = rgb
-    return f"&H{alpha:02X}{b:02X}{g:02X}{r:02X}&"
+    return f"&H{alpha:02X}{b:02X}{g:02X}{r:02X}"
 
 
 def generate_ass(
@@ -539,13 +537,19 @@ def generate_ass(
         start_ts = _ass_timestamp(phrase.start)
         end_ts = _ass_timestamp(phrase.end)
 
-        # Override tags for position, font size, and alignment
+        # Override tags for position, font size, alignment, and impact color
+        if phrase.is_background and impact_color:
+            r, g, b = impact_color
+            color_tag = f"\\c&H{b:02X}{g:02X}{r:02X}&"
+        else:
+            color_tag = ""
         override = (
             f"{{\\an{phrase.alignment}"
             f"\\pos({phrase.pos_x},{phrase.pos_y})"
             f"\\fs{phrase.font_size}"
-            f"\\bord{max(2, int(phrase.font_size * 0.08))}"
-            f"\\shad{max(1, int(phrase.font_size * 0.04))}"
+            f"\\bord{max(3, int(phrase.font_size * 0.10))}"
+            f"\\shad{max(2, int(phrase.font_size * 0.05))}"
+            f"{color_tag}"
             f"}}"
         )
 

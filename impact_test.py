@@ -181,13 +181,12 @@ def extract_impact_words(
             char_bonus = sum(w['length'] for w in chunk) * 0.1
             final_score = total_points + structural_bonus + char_bonus
 
-            # Minimum bar: the dominant signal (pause or stretch) must be present.
-            # A pure POS score with zero timing signal is not a reliable impact marker.
+            # Allow content words (nouns, verbs, adjectives) as well as timing signals
             max_pause = max(w['pause_after_raw'] for w in chunk)
             max_stretch = max(w['stretch_ratio'] for w in chunk)
-            has_timing_signal = max_pause >= 0.08 or max_stretch >= 1.3
+            has_signal = max_pause >= 0.04 or max_stretch >= 1.1 or any(not w['is_stop'] for w in chunk)
 
-            if final_score > 0 and has_timing_signal:
+            if final_score > 0 and has_signal:
                 all_chunks.append({
                     "text":      " ".join(w["word"] for w in chunk),
                     "score":     final_score,

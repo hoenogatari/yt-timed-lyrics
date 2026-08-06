@@ -10,6 +10,7 @@ import os
 import subprocess
 import logging
 import tempfile
+import shutil
 
 from moviepy import VideoFileClip, CompositeVideoClip
 
@@ -39,15 +40,18 @@ def _burn_ass_subtitles(base_video_path: str, ass_path: str, output_path: str) -
 
     Returns the path to the output video with subtitles.
     """
-    # FFmpeg needs forward slashes and escaped colons on Windows for the ass filter
-    ass_filter_path = ass_path.replace("\\", "/").replace(":", "\\:")
+    # Use clean temporary file without special characters or spaces to avoid FFmpeg filter escaping bugs
+    with tempfile.NamedTemporaryFile(suffix=".ass", delete=False) as tmp_ass:
+        clean_ass_path = tmp_ass.name
+    shutil.copy2(ass_path, clean_ass_path)
+
     encoder, enc_opts = _get_ffmpeg_encoder()
 
     cmd = [
         "ffmpeg",
         "-y",  # overwrite
         "-i", base_video_path,
-        "-vf", f"ass='{ass_filter_path}'",
+        "-vf", f"subtitles=filename='{clean_ass_path}'",
         "-c:v", encoder,
     ] + enc_opts + [
         "-c:a", "aac",
@@ -63,6 +67,9 @@ def _burn_ass_subtitles(base_video_path: str, ass_path: str, output_path: str) -
         capture_output=True,
         text=True,
     )
+
+    if os.path.exists(clean_ass_path):
+        os.remove(clean_ass_path)
 
     if result.returncode != 0:
         logger.error("FFmpeg subtitle burn-in failed:\n%s", result.stderr)
@@ -111,6 +118,88 @@ def _apply_mask_overlay(subbed_video_path: str, base_video_path: str, mask_video
     logger.info("Final composite written to: %s", output_path)
 
 
+def _composite_native_moviepy(base_vid: str, mask_vid: str, bg_ass: str, fg_ass: str, out_vid: str):
+    """Fallback 100% Python native MoviePy sandwich compositor (requires zero FFmpeg filter flags)."""
+    import pysubs2
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+    from moviepy import VideoFileClip, CompositeVideoClip, VideoClip
+
+    logger.info("Running native MoviePy sandwich compositor...")
+    base_clip = VideoFileClip(base_vid)
+    w, h = base_clip.size
+    fps = base_clip.fps
+    dur = base_clip.duration
+
+    def make_sub_clip(ass_path, default_color):
+        if not ass_path or not os.path.exists(ass_path):
+            return None
+        subs = pysubs2.load(ass_path)
+        if not subs:
+            return None
+
+        try:
+            font = ImageFont.truetype("Impact", size=int(h * 0.12))
+        except Exception:
+            font = ImageFont.load_default()
+
+        def make_frame(t):
+            ms = int(t * 1000)
+            img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img)
+
+            for line in subs:
+                if line.start <= ms <= line.end:
+                    import re
+                    txt = re.sub(r"\{.*?\}", "", line.text).strip()
+                    for tag in ["[BOLD_START]", "[BOLD_END]", "[ITALIC_START]", "[ITALIC_END]", "[IMPACT_START]", "[IMPACT_END]"]:
+                        txt = txt.replace(tag, "")
+                    if not txt:
+                        continue
+
+                    # Position
+                    pos_m = re.search(r"\\pos\((\d+),(\d+)\)", line.text)
+                    if pos_m:
+                        px, py = int(pos_m.group(1)), int(pos_m.group(2))
+                    else:
+                        px, py = w // 2, int(h * 0.35 if "bg" in ass_path else h * 0.75)
+
+                    fill_c = (255, 255, 0, 255) if ("bg" in ass_path or r"\c&H" in line.text) else default_color
+                    
+                    bbox = draw.textbbox((0, 0), txt, font=font)
+                    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                    tx, ty = px - tw // 2, py - th // 2
+                    draw.text((tx, ty), txt, font=font, fill=fill_c, stroke_width=5, stroke_fill=(0, 0, 0, 255))
+
+            return np.array(img)
+
+        return VideoClip(make_frame, duration=dur).with_fps(fps)
+
+    layers = [base_clip]
+
+    bg_sub_clip = make_sub_clip(bg_ass, (255, 255, 0, 255))
+    if bg_sub_clip:
+        layers.append(bg_sub_clip)
+
+    if mask_vid and os.path.exists(mask_vid):
+        fg_clip = VideoFileClip(base_vid)
+        mask_clip = VideoFileClip(mask_vid)
+        fg_clip = fg_clip.with_mask(mask_clip.to_mask())
+        layers.append(fg_clip.with_position("center"))
+
+    fg_sub_clip = make_sub_clip(fg_ass, (255, 255, 255, 255))
+    if fg_sub_clip:
+        layers.append(fg_sub_clip)
+
+    final = CompositeVideoClip(layers)
+    encoder, _ = _get_ffmpeg_encoder()
+    final.write_videofile(out_vid, fps=fps, codec=encoder, audio_codec="aac", threads=os.cpu_count() or 4)
+
+    base_clip.close()
+    final.close()
+    logger.info("Native MoviePy sandwich composite written to: %s", out_vid)
+
+
 def composite_ugc_video(
     base_video_path: str,
     mask_video_path: str,
@@ -120,7 +209,7 @@ def composite_ugc_video(
     colors: dict | None = None,
     font_dir: str | None = None,
 ):
-    """Three-pass sandwich compositing pipeline.
+    """Three-pass sandwich compositing pipeline with automatic MoviePy fallback.
 
     Args:
         base_video_path: Original video file
@@ -131,7 +220,6 @@ def composite_ugc_video(
         colors: Dict with fill_color and stroke_color (unused here — already in .ass)
         font_dir: Optional directory containing custom font files
     """
-    # Create temp files for the intermediate videos
     cache_dir = os.path.dirname(output_path)
     if bg_ass_path and os.path.exists(bg_ass_path):
         cache_dir = os.path.dirname(bg_ass_path)
@@ -144,18 +232,25 @@ def composite_ugc_video(
         
         # Step 1: Burn Background ASS subtitles onto the base video
         if bg_ass_path and os.path.exists(bg_ass_path):
-            _burn_ass_subtitles(current_base, bg_ass_path, bg_subbed_intermediate)
-            current_base = bg_subbed_intermediate
+            try:
+                _burn_ass_subtitles(current_base, bg_ass_path, bg_subbed_intermediate)
+                current_base = bg_subbed_intermediate
+            except Exception as exc:
+                logger.warning("FFmpeg burn-in failed (%s). Falling back to native MoviePy sandwich compositor...", exc)
+                _composite_native_moviepy(base_video_path, mask_video_path, bg_ass_path, fg_ass_path, output_path)
+                return
 
         # Step 2: Apply the foreground mask overlay
         _apply_mask_overlay(current_base, base_video_path, mask_video_path, sandwich_intermediate)
         
         # Step 3: Burn Foreground ASS subtitles onto the composited video
         if fg_ass_path and os.path.exists(fg_ass_path):
-            _burn_ass_subtitles(sandwich_intermediate, fg_ass_path, output_path)
+            try:
+                _burn_ass_subtitles(sandwich_intermediate, fg_ass_path, output_path)
+            except Exception as exc:
+                logger.warning("FFmpeg burn-in failed (%s). Falling back to native MoviePy sandwich compositor...", exc)
+                _composite_native_moviepy(base_video_path, mask_video_path, bg_ass_path, fg_ass_path, output_path)
         else:
-            # If no fg subs, the sandwich is the final output
-            import shutil
             shutil.copy2(sandwich_intermediate, output_path)
             
     finally:

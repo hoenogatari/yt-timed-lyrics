@@ -48,7 +48,7 @@ def prompt_url() -> str:
         print("  ⚠  Please enter a valid URL.\n")
 
 
-def run_pipeline(url: str, lang: str = "en", word_level: bool = False, use_modal: bool | None = None):
+def run_pipeline(url: str, lang: str = "en", word_level: bool = False, use_modal: bool | None = None, use_mlx: bool | None = None):
     """Execute the full download → transcribe → save pipeline."""
     log = logging.getLogger("yt-timed-lyrics")
 
@@ -76,8 +76,8 @@ def run_pipeline(url: str, lang: str = "en", word_level: bool = False, use_modal
     else:
         log.warning("No Genius lyrics found — will use raw Whisper transcription.")
 
-    # 2. Transcribe (Local or Modal GPU)
-    result = transcriber.transcribe(audio_bytes, lyrics, lang, word_level, use_modal=use_modal)
+    # 2. Transcribe (Local MLX, Local CPU, or Modal GPU)
+    result = transcriber.transcribe(audio_bytes, lyrics, lang, word_level, use_modal=use_modal, use_mlx=use_mlx)
 
     # 3. Save line-level SRT
     video_id = os.path.splitext(os.path.basename(mp3_path))[0]
@@ -113,6 +113,7 @@ def run_ugc_pipeline(
     impact_color: str | None = "yellow",
     burn: bool = False,
     use_modal: bool | None = None,
+    use_mlx: bool | None = None,
 ):
     """Execute the UGC masked subtitle pipeline."""
     log = logging.getLogger("yt-timed-lyrics")
@@ -163,29 +164,36 @@ def run_ugc_pipeline(
         log.info("Transcribing audio for word-level timestamps...")
         with open(audio_path, "rb") as f:
             audio_bytes = f.read()
-        result = transcriber.transcribe(audio_bytes, None, None, True, use_modal=use_modal)
+        result = transcriber.transcribe(audio_bytes, None, None, True, use_modal=use_modal, use_mlx=use_mlx)
         
         with open(srt_path, "w", encoding="utf-8") as f:
             f.write(result.get("words", result.get("lines")))
     else:
         log.info("Using cached transcription from .cache...")
         
-    # Get mask from Modal SAM 2
+    # Get subject tracking mask (Local or Modal SAM 2)
     if not os.path.exists(mask_path):
-        log.info("Sending video to Modal for SAM tracking...")
         with open(video_path, "rb") as f:
             video_bytes = f.read()
-        
-        import modal
-        modal.enable_output()
-        with masker.app.run():
-            mask_bytes = masker.generate_mask_video.remote(video_bytes)
-            
+
+        if use_modal:
+            log.info("Sending video to Modal for SAM tracking...")
+            import modal
+            modal.enable_output()
+            with masker.app.run():
+                mask_bytes = masker.generate_mask_video.remote(video_bytes)
+        else:
+            log.info("Running ultra-fast local subject segmentation on Mac...")
+            try:
+                mask_bytes = masker.generate_mask_video_fast(video_bytes)
+            except Exception as exc_fast:
+                log.warning("Fast segmentation failed (%s), falling back to SAM 2...", exc_fast)
+                mask_bytes = masker.generate_mask_video.local(video_bytes)
+
         with open(mask_path, "wb") as f:
             f.write(mask_bytes)
     else:
-        # Use cached mask track from .cache
-        pass
+        log.info("Using cached SAM mask track from .cache...")
         
     def parse_color_str(color_name: str) -> tuple[int, int, int] | None:
         if not color_name: return None
@@ -263,6 +271,7 @@ def main():
         description="YouTube → timed lyrics pipeline",
     )
     mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--mlx", action="store_true", help="Force local Apple Silicon MLX execution")
     mode_group.add_argument("--modal", action="store_true", help="Force cloud GPU execution via Modal")
     mode_group.add_argument("--local", action="store_true", help="Force local CPU/GPU execution (no Modal)")
 
@@ -274,29 +283,37 @@ def main():
     fetch_parser.add_argument("--lang", default="en", help="Language code for Whisper")
     fetch_parser.add_argument("--words", action="store_true", help="Generate word-level SRT")
     fetch_mode = fetch_parser.add_mutually_exclusive_group()
+    fetch_mode.add_argument("--mlx", action="store_true", help="Force local Apple Silicon MLX execution")
     fetch_mode.add_argument("--modal", action="store_true", help="Force cloud GPU execution via Modal")
     fetch_mode.add_argument("--local", action="store_true", help="Force local CPU/GPU execution (no Modal)")
     
     # Command: ugc-mask
     ugc_parser = subparsers.add_parser("ugc-mask", help="Generate masked UGC subtitles")
     ugc_parser.add_argument("video", help="Local video file path")
-    ugc_parser.add_argument("--style", type=int, default=1, choices=[1, 2, 3], help="Style mode (1: Karaoke, 2: Impact Background, 3: Italic Impact)")
+    ugc_parser.add_argument("--style", type=int, default=2, choices=[1, 2, 3], help="Style mode (1: Karaoke, 2: Impact Background, 3: Italic Impact)")
     ugc_parser.add_argument("--font-dir", type=str, default=None, help="Path to local font directory")
     ugc_parser.add_argument("--font", type=str, default="Inter", help="Font family to use (default: Inter)")
     ugc_parser.add_argument("--color", type=str, default=None, dest="base_color", help="Base subtitle color (e.g. 'white', 'yellow', '#FFFFFF'). Defaults to auto-extracted color.")
     ugc_parser.add_argument("--impact-color", type=str, default="yellow", help="Color for impact words (default: yellow)")
     ugc_parser.add_argument("--burn", action="store_true", help="Burn subtitles into a final composited video (compute intensive)")
     ugc_mode = ugc_parser.add_mutually_exclusive_group()
+    ugc_mode.add_argument("--mlx", action="store_true", help="Force local Apple Silicon MLX execution")
     ugc_mode.add_argument("--modal", action="store_true", help="Force cloud GPU execution via Modal")
     ugc_mode.add_argument("--local", action="store_true", help="Force local CPU/GPU execution (no Modal)")
 
     args = parser.parse_args()
 
     use_modal = None
-    if getattr(args, "modal", False):
+    use_mlx = None
+    if getattr(args, "mlx", False):
+        use_mlx = True
+        use_modal = False
+    elif getattr(args, "modal", False):
         use_modal = True
+        use_mlx = False
     elif getattr(args, "local", False):
         use_modal = False
+        use_mlx = False
 
     if args.command == "ugc-mask":
         run_ugc_pipeline(
@@ -308,11 +325,12 @@ def main():
             impact_color=args.impact_color,
             burn=args.burn,
             use_modal=use_modal,
+            use_mlx=use_mlx,
         )
     elif args.command == "fetch":
         url = args.url if args.url else prompt_url()
         lang = None if args.lang == "auto" else args.lang
-        run_pipeline(url, lang=lang, word_level=args.words, use_modal=use_modal)
+        run_pipeline(url, lang=lang, word_level=args.words, use_modal=use_modal, use_mlx=use_mlx)
     else:
         # Default interactive
         url = prompt_url()

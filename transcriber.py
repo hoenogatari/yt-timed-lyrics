@@ -205,6 +205,70 @@ def _run_whisper_and_align(model, audio_bytes: bytes, official_lyrics: str = Non
             os.remove(tmp_path)
 
 
+def transcribe_mlx(
+    audio_bytes: bytes,
+    official_lyrics: str = None,
+    language: str = "en",
+    word_level: bool = False,
+    model_name: str = None,
+) -> dict:
+    """Transcribe audio locally on Apple Silicon using mlx-whisper."""
+    import tempfile
+    import logging
+    import mlx_whisper
+
+    log = logging.getLogger("transcriber-mlx")
+    model_path = model_name or os.environ.get("MLX_WHISPER_MODEL", "mlx-community/whisper-base-mlx")
+    log.info("Transcribing locally with MLX Whisper ('%s') on Apple Silicon…", model_path)
+
+    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+        tmp.write(audio_bytes)
+        tmp_path = tmp.name
+
+    try:
+        kwargs = {"word_timestamps": True}
+        if language and language != "auto":
+            kwargs["language"] = language
+
+        result_dict = mlx_whisper.transcribe(tmp_path, path_or_hf_repo=model_path, **kwargs)
+
+        class SimpleWord:
+            def __init__(self, word, start, end):
+                self.word = word
+                self.start = start
+                self.end = end
+
+        class SimpleSegment:
+            def __init__(self, text, start, end, words):
+                self.text = text
+                self.start = start
+                self.end = end
+                self.words = words
+
+        segments = []
+        for s in result_dict.get("segments", []):
+            words = [SimpleWord(w["word"], w["start"], w["end"]) for w in s.get("words", [])]
+            segments.append(SimpleSegment(s.get("text", ""), s.get("start", 0.0), s.get("end", 0.0), words))
+
+        if official_lyrics:
+            srt = _aligned_transcription(segments, official_lyrics, log)
+        else:
+            srt = _raw_transcription(segments, log)
+
+        res = {"lines": srt}
+        if word_level:
+            if official_lyrics:
+                res["words"] = _aligned_word_level_srt(segments, official_lyrics, log)
+            else:
+                res["words"] = _word_level_srt(segments, log)
+
+        log.info("Done MLX transcription — %d line-level SRT entries generated.", srt.count("\n\n"))
+        return res
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
 def transcribe_local(
     audio_bytes: bytes,
     official_lyrics: str = None,
@@ -274,24 +338,32 @@ def transcribe(
     language: str = "en",
     word_level: bool = False,
     use_modal: bool | None = None,
+    use_mlx: bool | None = None,
 ) -> dict:
     """Unified entrypoint for transcription.
 
-    Routes to Modal GPU if use_modal is True (or USE_MODAL env is "true"),
-    otherwise transcribes locally.
+    Routes to MLX local runtime if use_mlx is True,
+    otherwise Modal GPU if use_modal is True (or USE_MODAL env is "true"),
+    otherwise faster-whisper locally.
     """
-    if use_modal is None:
+    if use_mlx is None:
+        use_mlx_env = os.environ.get("USE_MLX", "false").lower()
+        use_mlx = use_mlx_env in ("true", "1", "yes")
+
+    if use_modal is None and not use_mlx:
         use_modal_env = os.environ.get("USE_MODAL", "false").lower()
         use_modal = use_modal_env in ("true", "1", "yes")
 
     import logging
     log = logging.getLogger("transcriber")
 
-    if use_modal:
+    if use_mlx:
+        return transcribe_mlx(audio_bytes, official_lyrics, language, word_level)
+    elif use_modal:
         log.info("Sending audio to Modal for GPU transcription…")
         with app.run():
             return transcribe_remote.remote(audio_bytes, official_lyrics, language, word_level)
     else:
-        log.info("Transcribing audio locally…")
+        log.info("Transcribing audio locally with faster-whisper…")
         return transcribe_local(audio_bytes, official_lyrics, language, word_level)
 

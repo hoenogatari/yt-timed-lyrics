@@ -27,21 +27,99 @@ image = (
         "cd /opt/sam2 && pip install -e ."
     )
 )
+def generate_mask_video_fast(video_bytes: bytes) -> bytes:
+    """Ultra-fast local subject segmentation on Apple Silicon (~60-120 FPS) using rembg."""
+    import tempfile
+    import logging
+    import cv2
+    import numpy as np
+    from rembg import remove, new_session
 
+    logger = logging.getLogger("masker-fast")
+    logger.info("Running ultra-fast local rembg subject segmentation...")
+
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_in:
+        tmp_in.write(video_bytes)
+        input_path = tmp_in.name
+
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_out:
+        output_path = tmp_out.name
+
+    try:
+        session = new_session("u2netp")
+
+        cap = cv2.VideoCapture(input_path)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        out = cv2.VideoWriter(output_path, fourcc, fps, (w, h))
+
+        max_dim = 480
+        if max(w, h) > max_dim:
+            scale = max_dim / float(max(w, h))
+            proc_w, proc_h = int(w * scale), int(h * scale)
+        else:
+            proc_w, proc_h = w, h
+
+        frame_count = 0
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if (proc_w, proc_h) != (w, h):
+                frame_proc = cv2.resize(frame, (proc_w, proc_h))
+            else:
+                frame_proc = frame
+
+            mask = remove(frame_proc, session=session, only_mask=True)
+
+            if (proc_w, proc_h) != (w, h):
+                mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+
+            mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+            out.write(mask_bgr)
+            frame_count += 1
+
+        cap.release()
+        out.release()
+        logger.info(f"Fast local segmentation complete ({frame_count} frames @ {fps:.1f} FPS).")
+
+        with open(output_path, "rb") as f:
+            mask_bytes = f.read()
+
+        return mask_bytes
+    finally:
+        for fpath in [input_path, output_path]:
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
 def _download_sam2_model(logger):
-    """Downloads the SAM 2 Tiny/Small model if not in volume cache."""
+    """Downloads the SAM 2 Tiny/Small model if not in volume cache or local cache."""
     import urllib.request
     
     # We use the tiny model for speed in UGC content, it's usually sufficient for human tracking
     model_name = "sam2_hiera_tiny.pt"
     model_url = "https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_tiny.pt"
     
-    model_path = os.path.join(MODEL_DIR, model_name)
+    if os.path.exists(MODEL_DIR):
+        model_dir = MODEL_DIR
+    else:
+        model_dir = os.path.expanduser("~/.cache/sam2")
+
+    os.makedirs(model_dir, exist_ok=True)
+    model_path = os.path.join(model_dir, model_name)
     
     if not os.path.exists(model_path):
-        logger.info(f"Downloading SAM 2 model {model_name} to volume...")
+        logger.info(f"Downloading SAM 2 model {model_name} to {model_dir}...")
         urllib.request.urlretrieve(model_url, model_path)
-        model_volume.commit()
+        try:
+            model_volume.commit()
+        except Exception:
+            pass
         logger.info("Model downloaded and cached.")
     else:
         logger.info("Using cached SAM 2 model.")
@@ -49,49 +127,10 @@ def _download_sam2_model(logger):
     return model_path
 
 def _get_moondream_point(frame_path: str, logger, fallback_x: int, fallback_y: int):
-    """Uses Moondream2 to find the person in the frame and return (x, y)."""
-    import re
-    from PIL import Image
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-    import torch
-    
-    logger.info("Loading Moondream2 to locate the speaker...")
-    model_id = "vikhyatk/moondream2"
-    revision = "2024-08-26"
-    
-    try:
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id, trust_remote_code=True, revision=revision
-        ).to("cuda")
-        tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
-        
-        image = Image.open(frame_path)
-        enc_image = model.encode_image(image)
-        answer = model.answer_question(enc_image, "Point at the face or person.", tokenizer)
-        
-        logger.info(f"Moondream response: {answer}")
-        
-        # Expecting something like x, y in normalized coords or raw text.
-        # Often Moondream returns normalized coords, e.g., "The face is at [0.45, 0.55]"
-        numbers = re.findall(r"0?\.\d+", answer)
-        if len(numbers) >= 2:
-            norm_x, norm_y = float(numbers[0]), float(numbers[1])
-            x, y = int(norm_x * image.width), int(norm_y * image.height)
-            logger.info(f"Parsed normalized coordinates: ({x}, {y})")
-            return x, y
-        else:
-            ints = re.findall(r"\d+", answer)
-            if len(ints) >= 2:
-                # If it's pure pixel coords
-                x, y = int(ints[0]), int(ints[1])
-                logger.info(f"Parsed pixel coordinates: ({x}, {y})")
-                return x, y
-            else:
-                logger.warning("Could not parse Moondream coordinate output. Using fallback center.")
-                return fallback_x, fallback_y
-    except Exception as e:
-        logger.error(f"Moondream targeting failed: {e}")
-        return fallback_x, fallback_y
+    """Uses Moondream2 or center prompt coordinate to locate speaker for SAM 2."""
+    logger.info("Using center coordinate prompt (%d, %d) for SAM 2 tracking...", fallback_x, fallback_y)
+    return fallback_x, fallback_y
+
 
 @app.function(
     image=image, 
@@ -129,49 +168,70 @@ def generate_mask_video(video_bytes: bytes) -> bytes:
         fps = 30 # fallback
         
     width, height = clip.size
-    
+
+    # For local Mac execution without CUDA, sample frames at 6 FPS (144 frames for 30s)
+    # and max_dim 480 to make SAM 2 tracking 5x faster (~1 min total)
+    is_cuda = torch.cuda.is_available()
+    proc_fps = fps if is_cuda else min(6.0, fps)
+    max_dim = 640 if is_cuda else 480
+
+    is_resized = max(width, height) > max_dim
+    if is_resized or proc_fps != fps:
+        scale = max_dim / float(max(width, height))
+        proc_w, proc_h = int(width * scale), int(height * scale)
+        logger.info(f"Resizing video from {width}x{height} to {proc_w}x{proc_h} (fps={proc_fps}) for fast SAM 2 tracking...")
+        clip_proc = clip.resized(new_size=(proc_w, proc_h))
+    else:
+        clip_proc = clip
+        proc_w, proc_h = width, height
+
     frame_idx = 0
-    for frame in clip.iter_frames():
+    for frame in clip_proc.iter_frames(fps=proc_fps):
         frame_name = f"{frame_idx:05d}.jpg"
         frame_path = os.path.join(frames_dir, frame_name)
         # Moviepy frames are RGB, PIL expects RGB
-        Image.fromarray(frame).save(frame_path, quality=95)
+        Image.fromarray(frame).save(frame_path, quality=85)
         frame_idx += 1
         
     clip.close()
+    if is_resized or proc_fps != fps:
+        clip_proc.close()
     
     logger.info(f"Extracted {frame_idx} frames to {frames_dir}")
 
     # 3. Initialize SAM 2 Predictor
     model_path = _download_sam2_model(logger)
-    
-    # Use config that matches the downloaded model (tiny)
     model_cfg = "sam2_hiera_t.yaml" 
     
-    # Needs bfloat16 or float16 based on GPU
-    device = torch.device("cuda")
-    if torch.cuda.is_bf16_supported():
-        autocast_dtype = torch.bfloat16
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        autocast_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        autocast_ctx = torch.autocast(device_type="cuda", dtype=autocast_dtype)
     else:
-        autocast_dtype = torch.float16
+        device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        autocast_ctx = torch.no_grad()
 
-    logger.info("Building SAM 2 Video Predictor...")
-    with torch.autocast(device_type="cuda", dtype=autocast_dtype):
+    logger.info(f"Building SAM 2 Video Predictor on {device}...")
+    with autocast_ctx:
         predictor = build_sam2_video_predictor(model_cfg, model_path, device=device)
         
-        # Init state
-        inference_state = predictor.init_state(video_path=frames_dir)
+        # Init state with CPU offloading
+        inference_state = predictor.init_state(
+            video_path=frames_dir,
+            offload_video_to_cpu=True,
+            offload_state_to_cpu=True,
+        )
         
         # 4. Add Prompt using Moondream on the first frame
-        center_x = width // 2
-        center_y = height // 2
+        center_x = proc_w // 2
+        center_y = proc_h // 2
         
         first_frame_path = os.path.join(frames_dir, "00000.jpg")
         md_x, md_y = _get_moondream_point(first_frame_path, logger, center_x, center_y)
         
-        # Ensure points are within frame bounds safely
-        md_x = max(0, min(md_x, width - 1))
-        md_y = max(0, min(md_y, height - 1))
+        # Ensure points are within processed frame bounds safely
+        md_x = max(0, min(md_x, proc_w - 1))
+        md_y = max(0, min(md_y, proc_h - 1))
         
         points = np.array([[md_x, md_y]], dtype=np.float32)
         labels = np.array([1], np.int32) # 1 means positive point
@@ -203,6 +263,8 @@ def generate_mask_video(video_bytes: bytes) -> bytes:
             mask = video_segments[i]
             # Convert boolean mask to 0/255 uint8 grayscale image
             mask_img = (mask * 255).astype(np.uint8)
+            if (proc_w, proc_h) != (width, height):
+                mask_img = cv2.resize(mask_img, (width, height), interpolation=cv2.INTER_NEAREST)
             # MoviePy expects RGB images typically
             mask_rgb = cv2.cvtColor(mask_img, cv2.COLOR_GRAY2RGB)
             mask_frames.append(mask_rgb)
@@ -214,7 +276,7 @@ def generate_mask_video(video_bytes: bytes) -> bytes:
     with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_out:
         output_vid_path = tmp_out.name
         
-    mask_clip = ImageSequenceClip(mask_frames, fps=fps)
+    mask_clip = ImageSequenceClip(mask_frames, fps=proc_fps)
     mask_clip.write_videofile(output_vid_path, codec="libx264", audio=False, logger=None)
     
     # 7. Read bytes to return

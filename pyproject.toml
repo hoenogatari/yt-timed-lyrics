@@ -19,6 +19,12 @@ dependencies = [
     "nltk>=3.9",
     "typing_extensions>=4.0.0",
     "yt-dlp>=2026.2.21",
+    "mlx>=0.32.0",
+    "mlx-whisper>=0.4.3",
+    "mlx-vlm>=0.6.10",
+    "mediapipe>=1.0.0",
+    "rembg>=2.0.69",
+    "pysubs2>=1.8.1",
 ]
 
 [project.scripts]
