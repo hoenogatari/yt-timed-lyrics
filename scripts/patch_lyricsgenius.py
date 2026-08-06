@@ -9,7 +9,6 @@ Run after installing dependencies:
 
 import site
 import os
-import sys
 
 def patch():
     site_packages = site.getsitepackages()[0]

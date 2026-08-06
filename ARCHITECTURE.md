@@ -1,62 +1,75 @@
-# UGC Dynamic Subtitles - Architecture Reference
+# Architecture & Technical Reference
 
-This document outlines the high-level architecture of the `yt-timed-lyrics` UGC subtitle project, what each core script does, and how data safely flows from raw video to a final composited multi-layer reel.
-
-## High-Level Data Flow (The `ugc-mask` Pipeline)
-
-When you run `uv run cli.py ugc-mask videos/my_video.mp4`, the data moves through several distinct phases:
-
-1. **Extraction (Initialization)**
-   - The `.mp3` audio is extracted. 
-   - Whisper transcribes the audio into a highly accurate word-by-word `.srt`.
-   - `masker.py` (SAM 2) analyzes the video and cuts out the human speaker, generating a black-and-white `mask.mp4`.
-   - `color_extractor.py` scans the video frames to generate dynamic color combinations (unless you override this with `--color` via the CLI).
-
-2. **NLP Analysis & Grouping (`subtitle_engine.py` & `impact_test.py`)** 
-   - The SRT is split into small object arrays (`Phrase` and `Word` classes).
-   - Our `impact_test.py` NLTK algorithm scans each phrase. It looks at the **grammar** (Adjectives and Nouns get high scores) and the **timing** (words with >0.4s silences padding them get maximum "pause bonus" points). 
-   - It returns the precise indices representing the "impact words" of the sentence.
-
-3. **Spatial & Styling Pipeline (`subtitle_engine.py`)**
-   - Taking the impact words from NLP, the engine applies your chosen `--style` Mode (e.g. Mode 3 injects `{\i1}` tagging into the object array).
-   - The engine opens the `mask.mp4` and analyzes pixel quadrants. If the speaker takes up the bottom half of the screen, the text automatically navigates to the top half to prevent occlusion.
-   - It renders everything into standard `bg.ass` and `fg.ass` SubStation Alpha formats.
-
-4. **Sandwich Compositing (`compositor.py`)**
-   - **Pass 1:** FFmpeg burns `bg.ass` onto the raw video.
-   - **Pass 2:** MoviePy layers the human speaker (from `mask.mp4`) directly over the background text so the background text effectively hides *behind* the subject.
-   - **Pass 3:** FFmpeg burns `fg.ass` onto the final composited frame, creating a 3D depth-of-field text effect. 
-   - *(Note: If `--burn` is omitted, this entire hardware-intensive step is skipped)*.
+This document outlines the package architecture of `yt-timed-lyrics`, its core subpackages, and data flows for both YouTube timed lyrics alignment and 3D depth-of-field UGC video captioning.
 
 ---
 
-## Core File Roster
+## High-Level Architecture Overview
 
-### `cli.py`
-The entry point. It manages routing the commands and handles sorting your local environment. 
-- Organizes the generated data by dynamically creating new folders with Unix-timestamp prefixes (e.g. `1712869500_my_video/`).
-- Catches overrides like `--font Inter`, `--color white`, and `--impact-color yellow`.
+The codebase is structured under `src/yt_timed_lyrics/` into five clean domain modules:
 
-### `subtitle_engine.py`
-The brain of the subtitle layouts. 
-- Groups random strings of SRT words into intelligent visual clusters based on silent pauses.
-- Implements the 3 different styling modes stringing the raw text up into ASS syntax correctly.
-- Prevents ASS macro overriding (fixes the infamous double brackets `\{\\\i1\}` bug).
-- Evaluates the spatial quadrant empty-space checks.
+```
+src/yt_timed_lyrics/
+├── cli/                # Command-line entry points & subcommands
+├── lyrics/             # YouTube metadata extraction & Genius lyrics fetching
+├── mlx/                # Apple Silicon MLX local speech-to-text backend
+├── modal/              # Modal cloud GPU backend (Whisper transcription & SAM-2 masking)
+├── subtitles/          # SRT parsing, NLTK linguistic impact scoring, ASS styling engine
+├── transcriber/        # Unified speech-to-text orchestration interface
+└── video/              # Subject segmentation (rembg), color extraction, sandwich compositing
+```
 
-### `impact_test.py`
-The NLTK linguistic evaluator. 
-- Analyzes custom arrays of `.srt` words, tagging tokens as Nouns, Verbs, etc. 
-- Adds time multipliers (`pause_before` and `pause_after`) to heavily promote manually emphasized words.
-- Returns perfect boundaries (e.g., this phrase's impact words live between index `[2]` and `[4]`). This prevents the engine from confusing recurring duplicate words in a sentence.
+---
 
-### `compositor.py`
-The renderer. 
-- Operates a specialized, sequence-locked FFmpeg $\rightarrow$ MoviePy pipeline.
-- Bound down to `threads=1` inside MoviePy to ensure laptops and low-RAM hardware don't suffer catastrophic Out-Of-Memory float container crashes when mapping high-resolution mask tracking frames.
+## Data Pipelines
 
-### `masker.py`
-The Segment Anything 2 (SAM-2) wrapper. Takes the raw frames, figures out where the primary moving human subject is, and isolates them to a B&W threshold video.
+### 1. YouTube Timed Lyrics Pipeline (`fetch`)
 
-### `color_extractor.py`
-The automated colorist. It strips frames natively, converts them to HSV to ignore generic whites/blacks from lighting, and uses K-Means clustering to extract the video's aesthetic color palette recursively.
+```
+YouTube URL
+   │
+   ▼
+[lyrics.downloader]
+   ├─► yt-dlp ──► MP3 Audio
+   └─► Genius API ──► Lyric Text
+   │
+   ▼
+[transcriber]
+   ├─► MLX / faster-whisper / Modal GPU ──► Word Timestamps
+   └─► Alignment Engine ──► Aligned SRT (line & word-level)
+```
+
+1. **Extraction**: `yt-dlp` extracts the audio stream as `.mp3`.
+2. **Lyric Fetch**: `lyricsgenius` cleans video titles and retrieves official song lyrics.
+3. **Speech-to-Text**: Whisper generates word-level timestamps on local Apple Silicon (MLX), CPU/CUDA (`faster-whisper`), or Modal serverless GPU (`large-v3`).
+4. **Alignment**: Fuzzy matcher aligns official lyrics against Whisper word timing to produce accurate line and word-level `.srt` files.
+
+---
+
+### 2. UGC Masked Captions Pipeline (`ugc-mask`)
+
+```
+Input Video (.mp4)
+   │
+   ├─► [transcriber] ──► Word-level SRT
+   ├─► [video.masker] ──► Subject B&W Mask (mask.mp4)
+   └─► [video.color_extractor] ──► Color Palette
+   │
+   ▼
+[subtitles.ass_engine] + [subtitles.impact_analyzer]
+   ├─► NLTK POS Tagging & Silence Pause Scoring ──► Impact Emphasis Words
+   ├─► Quadrant Mask Analysis ──► Occlusion Prevention Coordinates
+   └─► Styled SubStation Alpha Generation ──► bg.ass & fg.ass
+   │
+   ▼
+[video.compositor] (Two-Pass Sandwich Composite)
+   ├─► Pass 1: Burn bg.ass on base video (FFmpeg)
+   ├─► Pass 2: Overlay masked subject over background text (MoviePy)
+   └─► Pass 3: Burn fg.ass on composited frame ──► Final 3D Video
+```
+
+1. **Segmentation (`video.masker`)**: Runs fast local `rembg` (Apple Silicon/CPU) or remote SAM-2 on Modal GPU to isolate human subjects to a black-and-white mask video.
+2. **Color Palette (`video.color_extractor`)**: Samples video frame luminance and clusters HSV colors to calculate dynamic contrast text fill and stroke colors.
+3. **Linguistic Salience (`subtitles.impact_analyzer`)**: Uses NLTK POS-tagging and uncapped silence padding heuristics to score and identify high-emphasis "impact words".
+4. **Placement (`subtitles.ass_engine`)**: Evaluates mask video quadrants to place text in open spaces and renders styled `.ass` files.
+5. **Sandwich Compositing (`video.compositor`)**: Bakes background text, overlays the human subject mask, and burns foreground text to render a 3D depth-of-field video caption effect.

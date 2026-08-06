@@ -1,7 +1,11 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "yt-timed-lyrics"
 version = "0.1.0"
-description = "YouTube → timed lyrics pipeline powered by Modal GPU and Genius API"
+description = "YouTube → timed lyrics and UGC video captions pipeline"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -25,7 +29,9 @@ dependencies = [
     "mediapipe>=1.0.0",
     "rembg>=2.0.69",
     "pysubs2>=1.8.1",
+    "pytest>=8.0.0",
 ]
 
 [project.scripts]
-yt-timed-lyrics = "cli:main"
+yt-timed-lyrics = "yt_timed_lyrics.cli.main:main"
+
