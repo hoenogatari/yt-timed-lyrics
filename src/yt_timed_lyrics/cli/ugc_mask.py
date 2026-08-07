@@ -99,28 +99,38 @@ def run_ugc_pipeline(
     with open(srt_path, "r", encoding="utf-8") as f:
         srt_content = f.read()
 
+    mask_engine = "cached"
     if not os.path.exists(mask_path):
         with open(video_path, "rb") as f:
             video_bytes = f.read()
 
         if use_modal:
             logger.info("Sending video to Modal for SAM tracking...")
+            mask_engine = "sam2_modal"
             import modal
             modal.enable_output()
             with masker_app.run():
                 mask_bytes = generate_mask_video.remote(video_bytes)
         else:
             logger.info("Running fast local subject segmentation...")
+            mask_engine = "fast_local"
             try:
                 mask_bytes = generate_mask_video_fast(video_bytes)
             except Exception as exc_fast:
                 logger.warning("Fast segmentation failed (%s), falling back to SAM 2...", exc_fast)
                 mask_bytes = generate_mask_video.local(video_bytes)
+                mask_engine = "sam2_local"
 
         with open(mask_path, "wb") as f:
             f.write(mask_bytes)
     else:
         logger.info("Using cached mask track from .cache...")
+
+    # Copy mask clip into run directory for easy access
+    out_mask_name = f"{safe_basename}_mask.mp4"
+    out_mask_path = os.path.join(out_dir, out_mask_name)
+    if not os.path.exists(out_mask_path):
+        shutil.copy2(mask_path, out_mask_path)
 
     # Resolve theme colors
     parsed_base = parse_color_str(base_color) if base_color else None
@@ -174,17 +184,19 @@ def run_ugc_pipeline(
     if not os.path.exists(out_video_path):
         shutil.copy2(video_path, out_video_path)
 
+    colors_dict = {"fill_color": fill_color, "stroke_color": stroke_color}
+
     if burn:
-        colors = {"fill_color": fill_color, "stroke_color": stroke_color}
         burned_path = os.path.join(out_dir, f"{safe_basename}_ugc_style{style}_burned.mp4")
         logger.info("Burning subtitles to final video with colors: Fill %s, Stroke %s...", fill_color, stroke_color)
-        composite_ugc_video(video_path, mask_path, bg_ass_path, fg_ass_path, burned_path, colors, font_dir)
+        composite_ugc_video(video_path, mask_path, bg_ass_path, fg_ass_path, burned_path, colors_dict, font_dir)
         logger.info("✅ Burned UGC Video ready at: %s", burned_path)
     else:
         logger.info("Skipping burn-in process (--burn not provided).")
 
     output_files = {
         "video_copy": basename,
+        "mask_video": out_mask_name,
         "bg_ass": os.path.basename(bg_ass_path) if bg_ass_path else None,
         "fg_ass": os.path.basename(fg_ass_path) if fg_ass_path else None,
     }
@@ -193,10 +205,18 @@ def run_ugc_pipeline(
 
     captions = {"word_srt": srt_content}
 
+    mask_info = {
+        "mask_video": out_mask_name,
+        "segmentation_engine": mask_engine,
+        "cached": mask_engine == "cached",
+        "file_size_bytes": os.path.getsize(out_mask_path) if os.path.exists(out_mask_path) else 0,
+    }
+
     meta = build_ugc_meta(
         video_path=video_path,
         style=style,
-        font_name=font_name,
+        preset=preset_obj.name,
+        font_name=font_name or (font_pool[0] if font_pool else "Impact"),
         font_dir=font_dir,
         base_color=base_color,
         impact_color=impact_color,
@@ -209,7 +229,8 @@ def run_ugc_pipeline(
             "fps": video_fps,
             "basename": basename,
         },
-        colors=colors,
+        colors=colors_dict,
+        mask_info=mask_info,
         transcription_info=trans_meta,
         captions=captions,
         output_files=output_files,

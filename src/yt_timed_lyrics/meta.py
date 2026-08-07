@@ -94,15 +94,17 @@ def build_fetch_meta(
 def build_ugc_meta(
     video_path: str,
     style: int,
-    font_name: str,
+    font_name: Optional[str],
     font_dir: Optional[str],
     base_color: Optional[str],
     impact_color: Optional[str],
     burn: bool,
     use_modal: Optional[bool],
     use_mlx: Optional[bool],
+    preset: Optional[str] = None,
     video_info: Optional[Dict[str, Any]] = None,
     colors: Optional[Dict[str, Any]] = None,
+    mask_info: Optional[Dict[str, Any]] = None,
     transcription_info: Optional[Dict[str, Any]] = None,
     captions: Optional[Dict[str, str]] = None,
     output_files: Optional[Dict[str, str]] = None,
@@ -114,6 +116,7 @@ def build_ugc_meta(
         "input": {
             "video": os.path.abspath(video_path),
             "style": style,
+            "preset": preset,
             "font": font_name,
             "font_dir": font_dir,
             "base_color": base_color,
@@ -129,6 +132,8 @@ def build_ugc_meta(
             "fill_color": list(colors["fill_color"]) if colors.get("fill_color") else None,
             "stroke_color": list(colors["stroke_color"]) if colors.get("stroke_color") else None,
         }
+    if mask_info:
+        meta["mask"] = mask_info
     whisper = _resolve_whisper_config(engine)
     meta["transcription"] = {
         "engine": engine,
