@@ -98,6 +98,9 @@ PRESETS: Dict[str, StylePreset] = {
 }
 
 
-def get_preset(name: str) -> StylePreset:
-    """Retrieves a style preset by name or returns default if not found."""
-    return PRESETS.get(name.lower(), PRESETS["italic_impact"])
+import os
+
+def get_preset(name: Optional[str] = None) -> StylePreset:
+    """Retrieves a style preset by name or environment variable SUBTITLE_PRESET."""
+    preset_name = name or os.getenv("SUBTITLE_PRESET", "italic_impact")
+    return PRESETS.get(preset_name.lower(), PRESETS["italic_impact"])
