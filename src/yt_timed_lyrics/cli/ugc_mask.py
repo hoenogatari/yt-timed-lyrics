@@ -45,17 +45,18 @@ def run_ugc_pipeline(
     style: int = 3,
     preset: Optional[str] = None,
     font_dir: Optional[str] = None,
-    font_name: str = "Impact",
+    font_name: Optional[str] = None,
     base_color: Optional[str] = None,
-    impact_color: Optional[str] = "yellow",
+    impact_color: Optional[str] = None,
     burn: bool = False,
     use_modal: Optional[bool] = None,
     use_mlx: Optional[bool] = None,
 ):
     """Execute UGC masked subtitle generation and optional video compositing pipeline."""
+    preset_obj = get_preset(preset) if preset else get_preset()
     if preset:
-        preset_obj = get_preset(preset)
         style = preset_obj.style_mode
+
     if not os.path.exists(video_path):
         logger.error("Video file not found: %s", video_path)
         return
@@ -121,22 +122,38 @@ def run_ugc_pipeline(
     else:
         logger.info("Using cached mask track from .cache...")
 
-    parsed_base = parse_color_str(base_color)
+    # Resolve theme colors
+    parsed_base = parse_color_str(base_color) if base_color else None
     if parsed_base:
-        logger.info("Using forced base color: %s %s", base_color, parsed_base)
-        colors = {"fill_color": parsed_base, "stroke_color": (0, 0, 0)}
+        fill_color = parsed_base
+        stroke_color = (0, 0, 0)
+    elif preset:
+        fill_color = preset_obj.theme.fill_color
+        stroke_color = preset_obj.theme.stroke_color
     else:
         logger.info("Extracting dominant video colors...")
         colors = get_subtitle_colors(video_path)
+        fill_color = colors["fill_color"]
+        stroke_color = colors["stroke_color"]
 
-    parsed_impact = parse_color_str(impact_color)
+    # Resolve impact color
+    if impact_color:
+        parsed_impact = parse_color_str(impact_color)
+    else:
+        parsed_impact = preset_obj.theme.impact_color
+
+    # Resolve fonts
+    if font_name:
+        font_pool = [font_name]
+    else:
+        font_pool = preset_obj.typography.font_pool
 
     probe_clip = VideoFileClip(video_path)
     video_w, video_h = probe_clip.size
     video_fps = probe_clip.fps or 30.0
     probe_clip.close()
 
-    logger.info("Generating styled ASS subtitles (Mode %d)...", style)
+    logger.info("Generating styled ASS subtitles (Mode %d, Preset '%s')...", style, preset_obj.name)
     paths = generate_ass_from_srt(
         srt_path=srt_path,
         mask_video_path=mask_path,
@@ -144,10 +161,10 @@ def run_ugc_pipeline(
         video_w=video_w,
         video_h=video_h,
         video_fps=video_fps,
-        fill_color=colors["fill_color"],
-        stroke_color=colors["stroke_color"],
+        fill_color=fill_color,
+        stroke_color=stroke_color,
         impact_color=parsed_impact,
-        font_pool=[font_name],
+        font_pool=font_pool,
         style_mode=style,
     )
     bg_ass_path = paths.get("bg_ass")
@@ -158,8 +175,9 @@ def run_ugc_pipeline(
         shutil.copy2(video_path, out_video_path)
 
     if burn:
+        colors = {"fill_color": fill_color, "stroke_color": stroke_color}
         burned_path = os.path.join(out_dir, f"{safe_basename}_ugc_style{style}_burned.mp4")
-        logger.info("Burning subtitles to final video with colors: Fill %s, Stroke %s...", colors['fill_color'], colors['stroke_color'])
+        logger.info("Burning subtitles to final video with colors: Fill %s, Stroke %s...", fill_color, stroke_color)
         composite_ugc_video(video_path, mask_path, bg_ass_path, fg_ass_path, burned_path, colors, font_dir)
         logger.info("✅ Burned UGC Video ready at: %s", burned_path)
     else:
