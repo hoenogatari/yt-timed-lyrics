@@ -38,11 +38,14 @@ def parse_color_str(color_name: Optional[str]) -> Optional[tuple[int, int, int]]
     return None
 
 
+from yt_timed_lyrics.subtitles.config import get_preset
+
 def run_ugc_pipeline(
     video_path: str,
-    style: int = 1,
+    style: int = 3,
+    preset: Optional[str] = None,
     font_dir: Optional[str] = None,
-    font_name: str = "Inter",
+    font_name: str = "Impact",
     base_color: Optional[str] = None,
     impact_color: Optional[str] = "yellow",
     burn: bool = False,
@@ -50,6 +53,9 @@ def run_ugc_pipeline(
     use_mlx: Optional[bool] = None,
 ):
     """Execute UGC masked subtitle generation and optional video compositing pipeline."""
+    if preset:
+        preset_obj = get_preset(preset)
+        style = preset_obj.style_mode
     if not os.path.exists(video_path):
         logger.error("Video file not found: %s", video_path)
         return

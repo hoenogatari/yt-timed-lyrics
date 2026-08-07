@@ -11,6 +11,8 @@ import numpy as np
 from yt_timed_lyrics.subtitles.models import Word, Phrase
 from yt_timed_lyrics.subtitles.parser import parse_word_srt
 from yt_timed_lyrics.subtitles.impact_analyzer import extract_impact_words, get_word_scores
+from yt_timed_lyrics.subtitles.config import TypographyConfig, ThemeConfig, GroupingConfig, StylePreset
+from yt_timed_lyrics.subtitles.strategies import StyleRegistry
 
 logger = logging.getLogger("yt_timed_lyrics.subtitles.ass_engine")
 
@@ -119,99 +121,20 @@ def group_words_to_phrases(
     return phrases
 
 
+from yt_timed_lyrics.subtitles.config import GroupingConfig, TypographyConfig
+from yt_timed_lyrics.subtitles.strategies import StyleRegistry
+
 def apply_styling(
     phrases: List[Phrase],
     font_pool: List[str],
     style_mode: int = 1,
     global_mean_dur: Optional[float] = None,
+    grouping_config: Optional[GroupingConfig] = None,
 ) -> List[Phrase]:
-    """Applies fonts, styles, and impact word routing based on style_mode (1, 2, or 3)."""
-    styled_phrases = []
-
-    if style_mode == 1:
-        # Mode 1: Cumulative Karaoke
-        for p in phrases:
-            cumulative_words = []
-            for i, w in enumerate(p.words):
-                cumulative_words.append(w)
-                if i + 1 < len(p.words):
-                    gap = p.words[i + 1].start - w.end
-                    if gap > PAUSE_THRESHOLD:
-                        end_time = w.end + WORD_LINGER_SECS
-                        new_p = Phrase(words=list(cumulative_words))
-                        new_p.start = w.start
-                        new_p.end = end_time
-                        styled_phrases.append(new_p)
-                        cumulative_words = []
-                        continue
-                    else:
-                        end_time = p.words[i + 1].start
-                else:
-                    end_time = p.end
-
-                new_p = Phrase(words=list(cumulative_words))
-                new_p.start = w.start
-                new_p.end = end_time
-                styled_phrases.append(new_p)
-
-    elif style_mode == 2:
-        # Mode 2: Impact Words in Background
-        for p in phrases:
-            impacts = extract_impact_words(p.words, max_words=2, global_mean_dur=global_mean_dur)
-            if impacts:
-                imp = impacts[0]
-                start_idx = imp['start_idx']
-                end_idx = imp['end_idx']
-
-                bg_w = p.words[start_idx:end_idx + 1]
-                fg_w = p.words[:start_idx] + p.words[end_idx + 1:]
-
-                bg_p = Phrase(words=bg_w)
-                bg_p.is_background = True
-                bg_p.start = p.start
-                bg_p.end = p.end
-                styled_phrases.append(bg_p)
-
-                if fg_w:
-                    fg_p = Phrase(words=fg_w)
-                    fg_p.start = p.start
-                    fg_p.end = p.end
-                    styled_phrases.append(fg_p)
-            else:
-                styled_phrases.append(p)
-
-    elif style_mode == 3:
-        # Mode 3: Selective Italic/Color Impact & Dynamic Bold
-        for p in phrases:
-            # Extract top 1-2 impact words for contrast
-            max_imp = 1 if len(p.words) <= 3 else 2
-            impact_chunks = extract_impact_words(p.words, max_words=max_imp, global_mean_dur=global_mean_dur)
-            impact_indices = set()
-            for chunk in impact_chunks:
-                for idx in range(chunk['start_idx'], chunk['end_idx'] + 1):
-                    impact_indices.add(idx)
-
-            scores = get_word_scores(p.words, global_mean_dur=global_mean_dur)
-            for i, w_score in enumerate(scores):
-                is_phrase_final = i == len(p.words) - 1
-                notable_pause = w_score['pause_after_raw'] > 0.2
-                content_pos = w_score['pos_tag'].startswith(('NN', 'VB', 'JJ', 'RB'))
-
-                is_bold = (is_phrase_final or notable_pause) and content_pos
-                is_italic = (i in impact_indices or w_score['pause_after_raw'] >= 0.2) and not w_score['is_stop']
-
-                if is_bold:
-                    p.words[i].text = "[BOLD_START]" + p.words[i].text + "[BOLD_END]"
-                if is_italic:
-                    p.words[i].text = "[ITALIC_START]" + p.words[i].text + "[ITALIC_END]"
-
-            p.text = " ".join(w.text for w in p.words)
-            styled_phrases.append(p)
-
-    else:
-        styled_phrases = phrases
-
-    return styled_phrases
+    """Applies fonts, styles, and impact word routing using plug-and-play StyleRegistry strategies."""
+    cfg = grouping_config or GroupingConfig()
+    strategy = StyleRegistry.get(style_mode)
+    return strategy.apply(phrases, cfg, global_mean_dur=global_mean_dur)
 
 
 def _get_mask_frame(mask_video_path: str, timestamp: float, video_fps: float) -> Optional[np.ndarray]:
@@ -416,7 +339,10 @@ def generate_ass(
 
         if impact_color:
             c_tag = f"\\c&H{impact_color[2]:02X}{impact_color[1]:02X}{impact_color[0]:02X}&"
-            reset_c_tag = f"\\c&H{fill_color[2]:02X}{fill_color[1]:02X}{fill_color[0]:02X}&"
+            if phrase.is_background:
+                reset_c_tag = f"\\c&H{impact_color[2]:02X}{impact_color[1]:02X}{impact_color[0]:02X}&"
+            else:
+                reset_c_tag = f"\\c&H{fill_color[2]:02X}{fill_color[1]:02X}{fill_color[0]:02X}&"
         else:
             c_tag = ""
             reset_c_tag = ""

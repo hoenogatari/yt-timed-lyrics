@@ -12,6 +12,18 @@ from yt_timed_lyrics.subtitles.parser import (
 from yt_timed_lyrics.subtitles.impact_analyzer import extract_impact_words, get_word_scores
 from yt_timed_lyrics.subtitles.ass_engine import generate_ass_from_srt, group_words_to_phrases, apply_styling
 
+from yt_timed_lyrics.subtitles.config import (
+    TypographyConfig,
+    ThemeConfig,
+    GroupingConfig,
+    StylePreset,
+    get_preset,
+)
+from yt_timed_lyrics.subtitles.strategies import (
+    BaseStyleStrategy,
+    StyleRegistry,
+)
+
 __all__ = [
     "Word",
     "Phrase",
@@ -27,4 +39,11 @@ __all__ = [
     "generate_ass_from_srt",
     "group_words_to_phrases",
     "apply_styling",
+    "TypographyConfig",
+    "ThemeConfig",
+    "GroupingConfig",
+    "StylePreset",
+    "get_preset",
+    "BaseStyleStrategy",
+    "StyleRegistry",
 ]

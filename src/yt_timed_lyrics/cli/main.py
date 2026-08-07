@@ -70,9 +70,10 @@ def main():
     # Command: ugc-mask
     ugc_parser = subparsers.add_parser("ugc-mask", help="Generate masked UGC subtitles")
     ugc_parser.add_argument("video", help="Local video file path")
-    ugc_parser.add_argument("--style", type=int, default=2, choices=[1, 2, 3], help="Style mode (1: Karaoke, 2: Impact Background, 3: Italic Impact)")
+    ugc_parser.add_argument("--style", type=int, default=3, choices=[1, 2, 3], help="Style mode (1: Karaoke, 2: Impact Background, 3: Italic Impact)")
+    ugc_parser.add_argument("--preset", type=str, default=None, help="Style preset name (e.g. italic_impact, karaoke, neon_cyber)")
     ugc_parser.add_argument("--font-dir", type=str, default=None, help="Path to local font directory")
-    ugc_parser.add_argument("--font", type=str, default="Inter", help="Font family to use (default: Inter)")
+    ugc_parser.add_argument("--font", type=str, default="Impact", help="Font family to use (default: Impact)")
     ugc_parser.add_argument("--color", type=str, default=None, dest="base_color", help="Base subtitle color")
     ugc_parser.add_argument("--impact-color", type=str, default="yellow", help="Color for impact words")
     ugc_parser.add_argument("--burn", action="store_true", help="Burn subtitles into final composited video")
@@ -99,6 +100,7 @@ def main():
         run_ugc_pipeline(
             args.video,
             style=args.style,
+            preset=args.preset,
             font_dir=args.font_dir,
             font_name=args.font,
             base_color=args.base_color,
