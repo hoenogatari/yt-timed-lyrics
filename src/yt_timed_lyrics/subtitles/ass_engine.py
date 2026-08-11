@@ -29,12 +29,23 @@ DEFAULT_FONT_POOL = [
     "Bangers",
 ]
 
-FONT_SIZE_RATIO_LARGE = 0.14   # for 1-2 word phrases
+FONT_SIZE_RATIO_LARGE = 0.12   # for 1-2 word phrases
 FONT_SIZE_RATIO_MEDIUM = 0.10  # for 3-4 word phrases
 FONT_SIZE_RATIO_SMALL = 0.08   # fallback
+MIN_FONT_SIZE_RATIO = 0.07     # strict minimum font height
+MAX_FONT_SIZE_RATIO = 0.14     # strict maximum font height
 
 MARGIN_X_FRAC = 0.05
 MARGIN_Y_FRAC = 0.06
+
+FONT_ASPECT_RATIOS = {
+    "Impact": 0.52,
+    "Bebas Neue": 0.40,
+    "Oswald": 0.46,
+    "Anton": 0.50,
+    "Bangers": 0.48,
+}
+
 
 
 def group_words_to_phrases(
@@ -168,57 +179,85 @@ def compute_text_positions(
     video_h: int,
     video_fps: float,
 ) -> List[Phrase]:
-    """Computes safe text positions using quadrant-based free space analysis."""
+    """Computes safe, stable text positions using 2D spatial grid density analysis and position hysteresis."""
     margin_x = int(video_w * MARGIN_X_FRAC)
     margin_y = int(video_h * MARGIN_Y_FRAC)
+
+    last_fg_pos: Optional[Tuple[int, int, int]] = None
 
     for phrase in phrases:
         mid_time = (phrase.start + phrase.end) / 2.0
         binary = _get_mask_frame(mask_video_path, mid_time, video_fps)
 
         if binary is None:
-            phrase.pos_x = video_w // 2
-            phrase.pos_y = video_h - margin_y - phrase.font_size
-            phrase.alignment = 2
+            if last_fg_pos and not phrase.is_background:
+                phrase.pos_x, phrase.pos_y, phrase.alignment = last_fg_pos
+            else:
+                phrase.pos_x = video_w // 2
+                phrase.pos_y = int(video_h * 0.85)
+                phrase.alignment = 2
             continue
-
-        top_half = binary[0:video_h // 2, :]
-        bottom_half = binary[video_h // 2:video_h, :]
-
-        black_top = np.sum(top_half == 0)
-        black_bottom = np.sum(bottom_half == 0)
 
         coords = cv2.findNonZero(binary)
         if coords is not None:
-            x, y, w, h = cv2.boundingRect(coords)
-            mask_top, mask_bottom = y, y + h
+            bx, by, bw, bh = cv2.boundingRect(coords)
+            mask_top, mask_bottom = by, by + bh
         else:
-            mask_top, mask_bottom = 0, 0
+            mask_top, mask_bottom = int(video_h * 0.2), int(video_h * 0.85)
+
+        y_top_end = int(video_h * 0.33)
+        y_bottom_start = int(video_h * 0.66)
+        x_left_end = int(video_w * 0.33)
+        x_right_start = int(video_w * 0.66)
+
+        bottom_center_area = binary[y_bottom_start:, x_left_end:x_right_start]
+        top_center_area = binary[:y_top_end, x_left_end:x_right_start]
+        left_side_area = binary[:, :x_left_end]
+        right_side_area = binary[:, x_right_start:]
+
+        bottom_center_density = np.mean(bottom_center_area == 255) if bottom_center_area.size > 0 else 0.0
+        top_center_density = np.mean(top_center_area == 255) if top_center_area.size > 0 else 0.0
+        left_side_density = np.mean(left_side_area == 255) if left_side_area.size > 0 else 0.0
+        right_side_density = np.mean(right_side_area == 255) if right_side_area.size > 0 else 0.0
 
         if phrase.is_background:
-            head_y = mask_top
-            if head_y < video_h * 0.1:
-                head_y = video_h // 3
-
+            bg_target_y = max(int(video_h * 0.22), mask_top + int((mask_bottom - mask_top) * 0.25))
+            bg_target_y = min(bg_target_y, int(video_h * 0.45))
             phrase.pos_x = video_w // 2
-            phrase.pos_y = head_y + (phrase.font_size // 2)
+            phrase.pos_y = bg_target_y
             phrase.alignment = 5
         else:
-            space_above = mask_top - margin_y
-            space_below = video_h - mask_bottom - margin_y
-
-            if black_bottom > black_top and space_below > phrase.font_size:
-                phrase.pos_x = video_w // 2
-                phrase.pos_y = mask_bottom + margin_y + phrase.font_size // 2
-                phrase.alignment = 8
-            elif space_above > phrase.font_size:
-                phrase.pos_x = video_w // 2
-                phrase.pos_y = max(margin_y + phrase.font_size, mask_top - margin_y)
-                phrase.alignment = 2
+            if bottom_center_density < 0.35:
+                pos_x = video_w // 2
+                if mask_bottom < video_h * 0.82:
+                    pos_y = max(mask_bottom + margin_y + phrase.font_size // 2, int(video_h * 0.82))
+                else:
+                    pos_y = int(video_h * 0.85)
+                alignment = 2
+            elif top_center_density < 0.20:
+                pos_x = video_w // 2
+                pos_y = min(max(margin_y + phrase.font_size, mask_top - margin_y), int(video_h * 0.22))
+                alignment = 8
+            elif left_side_density <= right_side_density:
+                pos_x = int(video_w * 0.25)
+                pos_y = int(video_h * 0.50)
+                alignment = 5
             else:
-                phrase.pos_x = video_w // 2
-                phrase.pos_y = video_h - margin_y - phrase.font_size
-                phrase.alignment = 2
+                pos_x = int(video_w * 0.75)
+                pos_y = int(video_h * 0.50)
+                alignment = 5
+
+            if last_fg_pos is not None:
+                prev_x, prev_y, prev_align = last_fg_pos
+                if prev_align == alignment and abs(pos_y - prev_y) < int(video_h * 0.15):
+                    pos_x, pos_y, alignment = prev_x, prev_y, prev_align
+                elif prev_align == alignment and abs(pos_x - prev_x) < int(video_w * 0.15):
+                    pos_x, pos_y, alignment = prev_x, prev_y, prev_align
+
+            phrase.pos_x = pos_x
+            phrase.pos_y = pos_y
+            phrase.alignment = alignment
+            last_fg_pos = (pos_x, pos_y, alignment)
 
     return phrases
 
@@ -230,16 +269,19 @@ def assign_styles(
     font_pool: Optional[List[str]] = None,
     seed: int = 42,
 ) -> List[Phrase]:
-    """Assigns font, size, and style to each phrase."""
+    """Assigns font, size, and style to each phrase with font metric width scaling and temporal smoothing."""
+    import re
     rng = random.Random(seed)
     fonts = font_pool or DEFAULT_FONT_POOL.copy()
+
+    prev_fg_font_size: Optional[int] = None
 
     for phrase in phrases:
         phrase.font_name = rng.choice(fonts)
 
         wc = len(phrase.words)
         if phrase.is_background:
-            ratio = 0.20
+            ratio = 0.16
         elif wc <= 2:
             ratio = FONT_SIZE_RATIO_LARGE
         elif wc <= 4:
@@ -247,14 +289,30 @@ def assign_styles(
         else:
             ratio = FONT_SIZE_RATIO_SMALL
 
-        jitter = rng.uniform(0.9, 1.1)
-        phrase.font_size = int(video_h * ratio * jitter)
+        base_size = int(video_h * ratio)
 
-        estimated_text_width = len(phrase.text) * phrase.font_size * 0.55
+        clean_text = re.sub(r"\[.*?\]", "", phrase.text)
+        aspect = FONT_ASPECT_RATIOS.get(phrase.font_name, 0.48)
+        estimated_text_width = len(clean_text) * base_size * aspect
         max_text_width = video_w * (1 - 2 * MARGIN_X_FRAC)
-        if estimated_text_width > max_text_width and len(phrase.text) > 0:
-            phrase.font_size = int(max_text_width / (len(phrase.text) * 0.55))
-            phrase.font_size = max(phrase.font_size, int(video_h * 0.04))
+
+        if estimated_text_width > max_text_width and len(clean_text) > 0:
+            target_size = int(max_text_width / (len(clean_text) * aspect))
+        else:
+            target_size = base_size
+
+        min_sz = int(video_h * MIN_FONT_SIZE_RATIO)
+        max_sz = int(video_h * MAX_FONT_SIZE_RATIO) if not phrase.is_background else int(video_h * 0.18)
+        target_size = max(min_sz, min(target_size, max_sz))
+
+        if not phrase.is_background and prev_fg_font_size is not None:
+            smoothed_size = int(0.65 * prev_fg_font_size + 0.35 * target_size)
+            phrase.font_size = max(min_sz, min(smoothed_size, max_sz))
+        else:
+            phrase.font_size = target_size
+
+        if not phrase.is_background:
+            prev_fg_font_size = phrase.font_size
 
     return phrases
 

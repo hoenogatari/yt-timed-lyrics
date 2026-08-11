@@ -105,3 +105,53 @@ def test_mode3_impact_color_reset_tags():
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+def test_assign_styles_font_smoothing_and_clamping():
+    from yt_timed_lyrics.subtitles.ass_engine import assign_styles
+    phrases = [
+        Phrase(words=[Word(text="I", start=0.0, end=0.5)]),
+        Phrase(words=[Word(text="want", start=0.5, end=1.0), Word(text="to", start=1.0, end=1.2), Word(text="understand", start=1.2, end=1.8), Word(text="this", start=1.8, end=2.0)]),
+        Phrase(words=[Word(text="now", start=2.1, end=2.5)]),
+    ]
+    assigned = assign_styles(phrases, video_w=1080, video_h=1920)
+    
+    # Verify all font sizes remain within strict bounds (7% to 14% of video_h: 134px to 268px)
+    for p in assigned:
+        assert 134 <= p.font_size <= 268
+
+    # Verify font size jumps are smoothed (difference between consecutive phrases is controlled)
+    diff1 = abs(assigned[1].font_size - assigned[0].font_size)
+    assert diff1 < 100
+
+
+def test_compute_text_positions_hysteresis(tmp_path):
+    import numpy as np
+    import cv2
+    from yt_timed_lyrics.subtitles.ass_engine import compute_text_positions
+
+    # Create dummy mask video with a centered subject in lower third
+    mask_video = str(tmp_path / "dummy_mask.mp4")
+    w, h, fps = 480, 360, 30.0
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    out = cv2.VideoWriter(mask_video, fourcc, fps, (w, h), isColor=False)
+    
+    # Draw frame with subject in center
+    frame = np.zeros((h, w), dtype=np.uint8)
+    cv2.rectangle(frame, (180, 100), (300, 320), 255, -1)
+    for _ in range(60):
+        out.write(frame)
+    out.release()
+
+    phrases = [
+        Phrase(words=[Word(text="First", start=0.0, end=0.5)], font_size=30),
+        Phrase(words=[Word(text="Second", start=0.6, end=1.0)], font_size=30),
+    ]
+
+    positioned = compute_text_positions(phrases, mask_video, w, h, fps)
+    assert len(positioned) == 2
+    # Verify second phrase retains position hysteresis (identical position and alignment to first phrase)
+    assert positioned[0].pos_x == positioned[1].pos_x
+    assert positioned[0].pos_y == positioned[1].pos_y
+    assert positioned[0].alignment == positioned[1].alignment
+
